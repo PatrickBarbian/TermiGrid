@@ -1,6 +1,6 @@
 [package]
 name = "termigrid"
-version = "1.9.1"
+version = "1.10.0"
 edition = "2024"
 description = "TermiGrid - Cross-platform Terminal Block Strip Designer & Labeling Exporter for Control Cabinet Manufacturing"
 authors = ["Patrick Barbian"]
@@ -51,7 +51,7 @@ winresource = "0.1"
 [package.metadata.android]
 package = "com.patrickbarbian.termigrid"
 apk_name = "TermiGrid"
-version_code = 10901
+version_code = 11000
 build_targets = ["aarch64-linux-android", "armv7-linux-androideabi", "x86_64-linux-android"]
 resources = "assets/android/res"
 
