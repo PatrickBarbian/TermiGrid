@@ -551,6 +551,9 @@ pub struct Project {
     /// User-defined custom terminal specs stored with this project.
     #[serde(default)]
     pub custom_specs: Vec<TerminalSpec>,
+    /// Deduplicated non-terminal devices extracted from imported BOMs for Geräte-BMK labeling.
+    #[serde(default)]
+    pub devices: Vec<crate::devices::DeviceEntry>,
 }
 
 impl Default for Project {
@@ -560,6 +563,7 @@ impl Default for Project {
             project_name: "Neues Projekt".to_string(),
             strips: Vec::new(),
             custom_specs: Vec::new(),
+            devices: Vec::new(),
         }
     }
 }

@@ -1,6 +1,7 @@
 pub mod android_insets;
 pub mod cad_canvas;
 pub mod components;
+pub mod devices_tab;
 pub mod eplan_modal;
 pub mod guide_content;
 pub mod guide_modal;
@@ -25,20 +26,23 @@ use crate::catalog::accessories::{
     calculate_end_plates, end_plate_width_tenths_mm, find_end_bracket,
 };
 use crate::catalog::{TerminalCatalog, TerminalSpec};
+use crate::devices::rules_db::DeviceLabelRulesDb;
+use crate::devices::{extract_devices_from_bom_rows, reapply_rules_to_devices};
 use crate::eplan::{
     export_eplan_roundtrip_package, generate_eplan_bridge_cs_script, import_eplan_csv_to_project,
-    AppConfig, EplanConfig, StartupArgs,
+    parse_eplan_bom_rows_path, AppConfig, EplanConfig, StartupArgs,
 };
 use crate::export::{
     csv::export_to_csv,
     dxf::{export_all_strips_to_dxf_dir, export_strip_to_dxf, sanitize_dxf_strip_filename},
     prepare_strips_for_export,
-    xlsx::export_to_xlsx,
+    xlsx::{export_devices_to_xlsx, export_to_xlsx},
     ExportOptions, PrintOrder,
 };
 use crate::i18n::{strings, tr, Language};
 use crate::import::{
-    import_pdf_bytes, import_pdf_path, planner::instantiate_imported_strip_with_mappings,
+    import_pdf_bytes, import_pdf_path, plan_from_bom_rows,
+    planner::instantiate_imported_strip_with_mappings,
 };
 use crate::model::bridging::{
     calculate_bridges, CombJumperSegment, WireBridgeReason, POTENTIAL_PALETTE,
@@ -61,6 +65,9 @@ use crate::ui::cad_canvas::{
 };
 use crate::ui::components::{
     CommandPaletteState, PaletteCommand, ToastActionKind, ToastQueue, ToastTone,
+};
+use crate::ui::devices_tab::{
+    show_devices_tab, show_label_translator_modal, DevicesTabAction, DevicesTabState,
 };
 use crate::ui::eplan_modal::{show_eplan_interface_modal, EplanModalAction, EplanModalState};
 use crate::ui::guide_content::GuideSearchState;
@@ -107,6 +114,7 @@ use crate::ui::updater::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Editor,
+    Devices,
     Database,
     Guide,
 }
@@ -261,6 +269,10 @@ pub struct TermiGridApp {
     last_eplan_csv_dir: Option<PathBuf>,
     eplan_modal: EplanModalState,
     guide_search: GuideSearchState,
+
+    // Geräte-BMK (Device Labeling) state & persistent label translator DB
+    device_rules_db: DeviceLabelRulesDb,
+    devices_tab: DevicesTabState,
 }
 
 impl TermiGridApp {
@@ -277,6 +289,7 @@ impl TermiGridApp {
         let strip_library = StripLibrary::load_default();
         let ui_prefs = UiPrefs::load_default();
         let app_config = AppConfig::load_default();
+        let device_rules_db = DeviceLabelRulesDb::load_default();
         let global_custom_specs = load_global_custom_specs();
         if !global_custom_specs.is_empty() {
             catalog.reload_active_with_custom(&global_custom_specs);
@@ -365,6 +378,8 @@ impl TermiGridApp {
             last_eplan_csv_dir: None,
             eplan_modal: EplanModalState::default(),
             guide_search: GuideSearchState::default(),
+            device_rules_db,
+            devices_tab: DevicesTabState::default(),
         };
 
         if let Some(csv_path) = startup_args.import_eplan_csv {
@@ -647,6 +662,31 @@ impl TermiGridApp {
         }
     }
 
+    fn populate_devices_from_non_terminal_rows(
+        &mut self,
+        rows: &[crate::import::pdf_parser::RawBomRow],
+        source_label: &str,
+        notify_when_nonempty: bool,
+    ) -> usize {
+        let mut extracted = extract_devices_from_bom_rows(rows, &self.device_rules_db);
+        if !self.devices_tab.hide_cables {
+            for d in &mut extracted {
+                d.include_in_export = true;
+            }
+        }
+        let count = extracted.len();
+        if count > 0 {
+            self.project.devices = extracted;
+            if notify_when_nonempty {
+                self.notify(
+                    ToastTone::Success,
+                    tr::toast_devices_extracted(self.lang, count, source_label),
+                );
+            }
+        }
+        count
+    }
+
     fn import_pdf_dialog(&mut self) {
         if let Some(path) = pick_import_pdf_path() {
             let label = path
@@ -656,7 +696,17 @@ impl TermiGridApp {
                 .to_string();
             match import_pdf_path(&path, &self.catalog) {
                 Ok(plan) => {
-                    self.pdf_import_modal.open_with_plan(label, plan);
+                    let dev_count = self.populate_devices_from_non_terminal_rows(
+                        &plan.non_terminal_raw_rows,
+                        &label,
+                        plan.strips.is_empty(),
+                    );
+                    if plan.strips.is_empty() && dev_count > 0 {
+                        self.show_welcome = false;
+                        self.active_tab = ActiveTab::Devices;
+                    } else {
+                        self.pdf_import_modal.open_with_plan(label, plan);
+                    }
                 }
                 Err(err) => {
                     self.pdf_import_modal.open_with_error(label, err.clone());
@@ -669,12 +719,183 @@ impl TermiGridApp {
     fn import_pdf_bytes_with_label(&mut self, source_label: String, bytes: &[u8]) {
         match import_pdf_bytes(bytes, &self.catalog) {
             Ok(plan) => {
-                self.pdf_import_modal.open_with_plan(source_label, plan);
+                let dev_count = self.populate_devices_from_non_terminal_rows(
+                    &plan.non_terminal_raw_rows,
+                    &source_label,
+                    plan.strips.is_empty(),
+                );
+                if plan.strips.is_empty() && dev_count > 0 {
+                    self.show_welcome = false;
+                    self.active_tab = ActiveTab::Devices;
+                } else {
+                    self.pdf_import_modal.open_with_plan(source_label, plan);
+                }
             }
             Err(err) => {
                 self.pdf_import_modal
                     .open_with_error(source_label, err.clone());
                 self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+            }
+        }
+    }
+
+    fn import_devices_pdf_dialog(&mut self) {
+        if let Some(path) = pick_import_pdf_path() {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Stückliste.pdf")
+                .to_string();
+            match import_pdf_path(&path, &self.catalog) {
+                Ok(plan) => {
+                    let count = self.populate_devices_from_non_terminal_rows(
+                        &plan.non_terminal_raw_rows,
+                        &label,
+                        true,
+                    );
+                    if count == 0 {
+                        self.notify(
+                            ToastTone::Warning,
+                            format!("Keine Nicht-Klemmen-Geräte in „{label}“ gefunden."),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+                }
+            }
+        }
+    }
+
+    fn import_devices_eplan_csv_dialog(&mut self) {
+        if let Some(path) = pick_import_eplan_csv_path() {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("EPLAN.csv")
+                .to_string();
+            match parse_eplan_bom_rows_path(&path, &self.app_config.eplan) {
+                Ok(raw_rows) => {
+                    let plan = plan_from_bom_rows(&raw_rows, &self.catalog);
+                    let count = self.populate_devices_from_non_terminal_rows(
+                        &plan.non_terminal_raw_rows,
+                        &label,
+                        true,
+                    );
+                    if count == 0 {
+                        self.notify(
+                            ToastTone::Warning,
+                            format!("Keine Nicht-Klemmen-Geräte in „{label}“ gefunden."),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.notify(
+                        ToastTone::Error,
+                        format!("{}: {err}", strings(self.lang).status_error),
+                    );
+                }
+            }
+        }
+    }
+
+    fn export_devices_xlsx_dialog(&mut self, use_short_bmk: bool) {
+        let base_name = sanitize_filename(&self.project.project_name);
+        let default_file = format!("{base_name}_Geraete_BMK.xlsx");
+        if let Some(path) = pick_export_xlsx_path(&default_file) {
+            let german_headers = matches!(self.lang, Language::De);
+            match export_devices_to_xlsx(&path, &self.project.devices, use_short_bmk, german_headers)
+            {
+                Ok((count, sheets)) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&default_file);
+                    self.notify(
+                        ToastTone::Success,
+                        tr::toast_devices_exported_xlsx(self.lang, count, sheets, fname),
+                    );
+                }
+                Err(err) => {
+                    self.notify(
+                        ToastTone::Error,
+                        format!("{}: {err}", strings(self.lang).status_error),
+                    );
+                }
+            }
+        }
+    }
+
+    fn apply_devices_tab_action(&mut self, action: DevicesTabAction) {
+        match action {
+            DevicesTabAction::ImportPdfBom => self.import_devices_pdf_dialog(),
+            DevicesTabAction::ImportEplanCsv => self.import_devices_eplan_csv_dialog(),
+            DevicesTabAction::ExportXlsx { use_short_bmk } => {
+                self.export_devices_xlsx_dialog(use_short_bmk);
+            }
+            DevicesTabAction::LearnDevice(idx) => {
+                if let Some(dev) = self.project.devices.get(idx).cloned()
+                    && let Some(saved_key) = self.device_rules_db.learn_device(
+                        &dev.article_number,
+                        &dev.type_number,
+                        &dev.manufacturer,
+                        &dev.device_group,
+                        &dev.label_type,
+                    )
+                {
+                    if let Err(err) = self.device_rules_db.save_default() {
+                        self.notify(
+                            ToastTone::Error,
+                            format!(
+                                "device_label_rules.json konnte nicht gespeichert werden: {err}"
+                            ),
+                        );
+                    } else {
+                        reapply_rules_to_devices(
+                            &mut self.project.devices,
+                            &self.device_rules_db,
+                            false,
+                        );
+                        self.notify(
+                            ToastTone::Success,
+                            tr::toast_device_learned(self.lang, &saved_key, &dev.label_type),
+                        );
+                    }
+                }
+            }
+            DevicesTabAction::ReapplyRules => {
+                reapply_rules_to_devices(&mut self.project.devices, &self.device_rules_db, true);
+                self.notify(
+                    ToastTone::Info,
+                    if matches!(self.lang, Language::De) {
+                        "Geräte-BMK anhand des Schild-Übersetzers neu zugeordnet.".to_string()
+                    } else {
+                        "Re-classified device tags using the Label Translator.".to_string()
+                    },
+                );
+            }
+            DevicesTabAction::SaveRulesDb => {
+                if let Err(err) = self.device_rules_db.save_default() {
+                    self.notify(
+                        ToastTone::Error,
+                        format!("device_label_rules.json konnte nicht gespeichert werden: {err}"),
+                    );
+                } else {
+                    reapply_rules_to_devices(&mut self.project.devices, &self.device_rules_db, false);
+                }
+            }
+            DevicesTabAction::ResetRulesDb => {
+                self.device_rules_db = DeviceLabelRulesDb::with_defaults();
+                let _ = self.device_rules_db.save_default();
+                reapply_rules_to_devices(&mut self.project.devices, &self.device_rules_db, true);
+                self.notify(
+                    ToastTone::Info,
+                    if matches!(self.lang, Language::De) {
+                        "Schild-Übersetzer auf Standardregeln zurückgesetzt.".to_string()
+                    } else {
+                        "Label Translator reset to default rules.".to_string()
+                    },
+                );
             }
         }
     }
@@ -849,9 +1070,19 @@ impl TermiGridApp {
 
     fn import_eplan_csv_from_path(&mut self, path: &Path) {
         let s = strings(self.lang);
+        let source_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("EPLAN.csv")
+            .to_string();
         match import_eplan_csv_to_project(path, &self.catalog, &self.app_config.eplan) {
             Ok((proj, report)) => {
                 self.project = proj;
+                let dev_count = self.populate_devices_from_non_terminal_rows(
+                    &report.non_terminal_rows,
+                    &source_label,
+                    false,
+                );
                 self.reload_catalog_with_all_custom();
                 self.undo_stack.clear();
                 self.redo_stack.clear();
@@ -862,24 +1093,35 @@ impl TermiGridApp {
                 self.selected_blocks.clear();
                 self.selected_end_bracket = None;
                 self.show_welcome = false;
-                self.active_tab = ActiveTab::Editor;
+                self.active_tab = if report.strips.is_empty() && dev_count > 0 {
+                    ActiveTab::Devices
+                } else {
+                    ActiveTab::Editor
+                };
                 self.mobile_pane = MobilePane::Cad;
                 self.last_eplan_csv_dir = path.parent().map(Path::to_path_buf);
 
-                let tone = if report.unknown_articles.is_empty() {
-                    ToastTone::Success
+                if report.strips.is_empty() && dev_count > 0 {
+                    self.notify(
+                        ToastTone::Success,
+                        tr::toast_devices_extracted(self.lang, dev_count, &source_label),
+                    );
                 } else {
-                    ToastTone::Warning
-                };
-                self.notify(
-                    tone,
-                    tr::toast_eplan_csv_imported(
-                        self.lang,
-                        report.strips.len(),
-                        report.total_blocks,
-                        report.unknown_articles.len(),
-                    ),
-                );
+                    let tone = if report.unknown_articles.is_empty() {
+                        ToastTone::Success
+                    } else {
+                        ToastTone::Warning
+                    };
+                    self.notify(
+                        tone,
+                        tr::toast_eplan_csv_imported(
+                            self.lang,
+                            report.strips.len(),
+                            report.total_blocks,
+                            report.unknown_articles.len(),
+                        ),
+                    );
+                }
             }
             Err(err) => {
                 self.notify(ToastTone::Error, format!("{}: {err}", s.status_error));
@@ -1049,6 +1291,7 @@ impl eframe::App for TermiGridApp {
             || self.pdf_import_modal.open
             || self.strip_library_modal.open
             || self.save_strip_library_modal.open
+            || self.devices_tab.translator_modal_open
             || self.show_about_modal
             || self.show_close_confirm_modal
             || self.tour.is_active();
@@ -1317,6 +1560,7 @@ impl eframe::App for TermiGridApp {
 
                 let tab_items = [
                     (ActiveTab::Editor, UiIcon::CadEditor, s.tab_editor, ""),
+                    (ActiveTab::Devices, UiIcon::Devices, tr::tab_devices(self.lang), ""),
                     (ActiveTab::Database, UiIcon::Database, s.tab_database, ""),
                     (ActiveTab::Guide, UiIcon::Guide, s.tab_guide, ""),
                 ];
@@ -1641,6 +1885,21 @@ impl eframe::App for TermiGridApp {
                     );
                 });
             }
+            ActiveTab::Devices => {
+                let mut dev_action = None;
+                egui::CentralPanel::default().show(ui, |ui| {
+                    dev_action = show_devices_tab(
+                        ui,
+                        &mut self.project.devices,
+                        &self.device_rules_db,
+                        &mut self.devices_tab,
+                        self.lang,
+                    );
+                });
+                if let Some(action) = dev_action {
+                    self.apply_devices_tab_action(action);
+                }
+            }
             ActiveTab::Database => {
                 let mut db_action = None;
                 egui::CentralPanel::default().show(ui, |ui| {
@@ -1668,6 +1927,16 @@ impl eframe::App for TermiGridApp {
                     self.show_editor_panels(ui);
                 }
             }
+        }
+
+        // Modal dialog for Geräte-BMK Label Translator ("Schild-Übersetzer verwalten")
+        if let Some(action) = show_label_translator_modal(
+            ui.ctx(),
+            &mut self.device_rules_db,
+            &mut self.devices_tab,
+            self.lang,
+        ) {
+            self.apply_devices_tab_action(action);
         }
 
         // Modal dialog for manual terminal database editing (zero-recompile spec overrides)

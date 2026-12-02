@@ -6,6 +6,7 @@ use crate::catalog::accessories::{
 };
 use crate::catalog::{TerminalCatalog, TerminalSpec, TierSpec};
 use crate::eplan::config::{normalize_article_key, EplanConfig};
+use crate::import::pdf_parser::RawBomRow;
 use crate::import::rules::{
     find_matching_end_bracket, BomRowDisposition, CompiledImportRules, ManufacturerDetection,
 };
@@ -19,6 +20,8 @@ pub struct EplanCsvImportReport {
     pub total_blocks: usize,
     pub total_preexisting_accessories: usize,
     pub unknown_articles: Vec<String>,
+    /// Non-terminal BOM rows captured alongside terminal strips for Geräte-BMK labeling.
+    pub non_terminal_rows: Vec<RawBomRow>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,6 +110,7 @@ pub fn import_eplan_csv_to_project(
         project_name: proj_name,
         strips: report.strips.clone(),
         custom_specs: report.custom_specs.clone(),
+        devices: Vec::new(),
     };
     project.normalize();
     Ok((project, report))
@@ -122,6 +126,55 @@ pub fn import_eplan_csv_path(
         .map_err(|e| format!("EPLAN CSV konnte nicht gelesen werden ({}): {e}", path.display()))?;
     let raw = decode_csv_text(&bytes);
     parse_eplan_csv_str(&raw, catalog, config)
+}
+
+/// Parses all raw BOM rows from an EPLAN CSV file on disk (for Geräte-BMK extraction).
+pub fn parse_eplan_bom_rows_path(
+    path: &Path,
+    config: &EplanConfig,
+) -> Result<Vec<RawBomRow>, String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("EPLAN CSV konnte nicht gelesen werden ({}): {e}", path.display()))?;
+    let raw = decode_csv_text(&bytes);
+    parse_eplan_bom_rows_str(&raw, config)
+}
+
+/// Parses all raw BOM rows from EPLAN CSV text into `RawBomRow` records (preserving all devices).
+pub fn parse_eplan_bom_rows_str(
+    raw: &str,
+    config: &EplanConfig,
+) -> Result<Vec<RawBomRow>, String> {
+    let cleaned = raw.trim_start_matches('\u{feff}');
+    let delimiter = detect_effective_delimiter(cleaned, config.csv_delimiter);
+    let rows = parse_rfc4180_csv(cleaned, delimiter);
+
+    let (header_idx, cols) = find_header_row(&rows).ok_or_else(|| {
+        "EPLAN CSV enthält keine gültige Kopfzeile (erwartet z.B. BMK;Bezeichnung;Typnummer;Hersteller;Artikelnummer;Menge)."
+            .to_string()
+    })?;
+
+    let mut out = Vec::new();
+    for row in rows.iter().skip(header_idx + 1) {
+        if row.iter().all(|c| c.trim().is_empty()) {
+            continue;
+        }
+        let raw_bmk = cell(row, Some(cols.bmk));
+        let bmk = CompiledImportRules::normalize_bmk(raw_bmk);
+        if bmk.is_empty() {
+            continue;
+        }
+        let qty = parse_qty(cell(row, cols.qty)).unwrap_or(1).max(1);
+        out.push(RawBomRow {
+            page: 1,
+            bmk,
+            quantity: qty,
+            description: cell(row, cols.description).trim().to_string(),
+            type_number: cell(row, cols.type_no).trim().to_string(),
+            supplier: cell(row, cols.supplier).trim().to_string(),
+            article_number: cell(row, cols.article_no).trim().to_string(),
+        });
+    }
+    Ok(out)
 }
 
 /// Parses EPLAN P8 terminal CSV text (`;` separated by default, UTF-8 with optional BOM).
@@ -144,6 +197,7 @@ pub fn parse_eplan_csv_str(
     let mut strip_map: BTreeMap<String, StripBuilder> = BTreeMap::new();
     let mut custom_specs: Vec<TerminalSpec> = Vec::new();
     let mut unknown_articles: Vec<String> = Vec::new();
+    let mut non_terminal_rows: Vec<RawBomRow> = Vec::new();
     let mut total_preexisting_accessories = 0usize;
 
     for row in rows.iter().skip(header_idx + 1) {
@@ -180,6 +234,30 @@ pub fn parse_eplan_csv_str(
             ManufacturerDetection::Supported(m) => Some(m.as_str()),
             _ => None,
         };
+
+        // Route genuine non-terminal device rows (without terminal pin number) to Geräte-BMK
+        if terminal_no.is_empty() && !strip_map.contains_key(&bmk) {
+            let already_device = non_terminal_rows.iter().any(|r| r.bmk == bmk);
+            let pre_disp =
+                rules.classify_bom_row(supplier, raw_article, &clean_type, description, catalog);
+            if already_device
+                || matches!(
+                    pre_disp,
+                    BomRowDisposition::NonTerminal | BomRowDisposition::Foreign(_)
+                )
+            {
+                non_terminal_rows.push(RawBomRow {
+                    page: 1,
+                    bmk,
+                    quantity: parsed_qty.unwrap_or(1).max(1),
+                    description: description.to_string(),
+                    type_number: raw_type.to_string(),
+                    supplier: supplier.to_string(),
+                    article_number: raw_article.to_string(),
+                });
+                continue;
+            }
+        }
 
         let builder = strip_map.entry(bmk.clone()).or_insert_with(|| {
             strip_order.push(bmk.clone());
@@ -341,9 +419,9 @@ pub fn parse_eplan_csv_str(
         }
     }
 
-    if strips.is_empty() {
+    if strips.is_empty() && non_terminal_rows.is_empty() {
         return Err(
-            "In der EPLAN-CSV-Datei wurden keine verwertbaren Klemmenleisten gefunden."
+            "In der EPLAN-CSV-Datei wurden keine verwertbaren Klemmenleisten oder Geräte gefunden."
                 .to_string(),
         );
     }
@@ -354,6 +432,7 @@ pub fn parse_eplan_csv_str(
         total_blocks,
         total_preexisting_accessories,
         unknown_articles,
+        non_terminal_rows,
     })
 }
 
@@ -566,7 +645,10 @@ fn find_header_row(rows: &[Vec<String>]) -> Option<(usize, ColumnIndices)> {
         }
 
         if let Some(bmk_col) = bmk
-            && (article_no.is_some() || type_no.is_some() || terminal_no.is_some())
+            && (article_no.is_some()
+                || type_no.is_some()
+                || terminal_no.is_some()
+                || description.is_some())
         {
             return Some((
                 idx,

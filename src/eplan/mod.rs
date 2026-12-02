@@ -7,7 +7,8 @@ use std::path::PathBuf;
 
 pub use config::{default_config_path, normalize_article_key, AppConfig, EplanConfig};
 pub use csv_import::{
-    import_eplan_csv_path, import_eplan_csv_to_project, parse_eplan_csv_str, EplanCsvImportReport,
+    import_eplan_csv_path, import_eplan_csv_to_project, parse_eplan_bom_rows_path,
+    parse_eplan_bom_rows_str, parse_eplan_csv_str, EplanCsvImportReport,
 };
 pub use roundtrip_export::{
     build_eplan_accessory_rows, export_eplan_roundtrip_package, generate_eplan_bridge_cs_script,
@@ -183,6 +184,7 @@ mod tests {
             project_name: "Test".to_string(),
             strips: report.strips.clone(),
             custom_specs: Vec::new(),
+            devices: Vec::new(),
         };
 
         // When export_added_accessories_only == true, pre-existing 2x 249-117 are skipped,
@@ -218,6 +220,7 @@ mod tests {
             project_name: "RoundtripTest".to_string(),
             strips: vec![s1, s2],
             custom_specs: Vec::new(),
+            devices: Vec::new(),
         };
 
         let out_dir = std::env::temp_dir().join(format!(

@@ -792,6 +792,95 @@ pub fn export_to_xlsx(
     Ok(total_labels)
 }
 
+/// Exports selected `Geräte-BMK` device entries to a print-ready Excel workbook,
+/// creating **one dedicated worksheet tab per Label Type (`Schildtyp`)**.
+///
+/// Every cell is strictly formatted as Excel `Text` (`"@"`) so workshop label printers
+/// import exact designations without Excel auto-formatting dates or numbers.
+/// Returns `(exported_device_count, worksheet_count)`.
+pub fn export_devices_to_xlsx(
+    path: &Path,
+    devices: &[crate::devices::DeviceEntry],
+    use_short_bmk: bool,
+    german_headers: bool,
+) -> Result<(usize, usize), XlsxError> {
+    let mut workbook = Workbook::new();
+
+    // Strict Excel Text format ('@') applied to ALL cells.
+    let header_text_fmt = Format::new().set_num_format("@").set_bold();
+    let cell_text_fmt = Format::new().set_num_format("@");
+
+    let unmapped_sheet = if german_headers {
+        "Unbekannt"
+    } else {
+        "Unmapped"
+    };
+
+    // Group included devices by Schildtyp (BTreeMap ensures deterministic alphabetical tab order)
+    let mut grouped: BTreeMap<String, Vec<&crate::devices::DeviceEntry>> = BTreeMap::new();
+    for dev in devices.iter().filter(|d| d.include_in_export) {
+        let key = if dev.label_type.trim().is_empty() {
+            unmapped_sheet.to_string()
+        } else {
+            dev.label_type.trim().to_string()
+        };
+        grouped.entry(key).or_default().push(dev);
+    }
+
+    let headers = if german_headers {
+        ["BMK", "Hersteller", "Typnummer", "Gerätegruppe"]
+    } else {
+        ["Device Tag", "Manufacturer", "Type Number", "Device Group"]
+    };
+
+    let mut used_names_lower: Vec<String> = Vec::new();
+    let mut total_devices = 0usize;
+    let mut sheet_count = 0usize;
+
+    if grouped.is_empty() {
+        let ws = workbook.add_worksheet();
+        let tab = sanitize_excel_sheet_name(
+            if german_headers { "Geräte-BMK" } else { "Device-BMK" },
+            &mut used_names_lower,
+            &[],
+        );
+        ws.set_name(&tab)?;
+        for (col, h) in headers.iter().enumerate() {
+            ws.write_string_with_format(0, col as u16, *h, &header_text_fmt)?;
+        }
+        sheet_count = 1;
+    } else {
+        for (label_type, entries) in &grouped {
+            let tab_name = sanitize_excel_sheet_name(label_type, &mut used_names_lower, &[]);
+            let ws = workbook.add_worksheet();
+            ws.set_name(&tab_name)?;
+            sheet_count += 1;
+
+            for (col, h) in headers.iter().enumerate() {
+                ws.write_string_with_format(0, col as u16, *h, &header_text_fmt)?;
+            }
+
+            for (i, dev) in entries.iter().enumerate() {
+                let row_idx = (i + 1) as u32;
+                let bmk_val = dev.export_bmk(use_short_bmk);
+                ws.write_string_with_format(row_idx, 0, &bmk_val, &cell_text_fmt)?;
+                ws.write_string_with_format(row_idx, 1, dev.manufacturer.trim(), &cell_text_fmt)?;
+                ws.write_string_with_format(row_idx, 2, dev.export_type_number(), &cell_text_fmt)?;
+                ws.write_string_with_format(row_idx, 3, dev.device_group.trim(), &cell_text_fmt)?;
+                total_devices += 1;
+            }
+
+            ws.set_column_width(0, 22)?;
+            ws.set_column_width(1, 20)?;
+            ws.set_column_width(2, 26)?;
+            ws.set_column_width(3, 28)?;
+        }
+    }
+
+    workbook.save(path)?;
+    Ok((total_devices, sheet_count))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -818,5 +907,66 @@ mod tests {
         let long = "ABCDEFGHIJKLMNOPQRSTUVWXYZ_1234567890";
         let truncated = sanitize_excel_sheet_name(long, &mut used, &reserved);
         assert_eq!(truncated.chars().count(), 31);
+    }
+
+    #[test]
+    fn devices_xlsx_groups_by_label_type_into_separate_worksheets() {
+        use crate::devices::classifier::ClassificationSource;
+        use crate::devices::DeviceEntry;
+
+        let devices = vec![
+            DeviceEntry {
+                bmk: "=NSV+A01-F1".to_string(),
+                manufacturer: "ABB".to_string(),
+                article_number: "2CDS251001R0165".to_string(),
+                type_number: "S201-B16".to_string(),
+                description: "Leitungsschutzschalter".to_string(),
+                device_group: "LS / FI-Schalter".to_string(),
+                label_type: "Standard-LS-Schild (17,5 mm)".to_string(),
+                include_in_export: true,
+                accessory_count: 1,
+                is_cable: false,
+                source: ClassificationSource::KeywordRule,
+            },
+            DeviceEntry {
+                bmk: "=NSV+A01-K1".to_string(),
+                manufacturer: "Siemens".to_string(),
+                article_number: "3RT2015-1BB41".to_string(),
+                type_number: "3RT2015-1BB41".to_string(),
+                description: "Leistungsschütz".to_string(),
+                device_group: "Schütz / Hilfsschütz".to_string(),
+                label_type: "Siemens-Standardschild (3RT/3RH)".to_string(),
+                include_in_export: true,
+                accessory_count: 0,
+                is_cable: false,
+                source: ClassificationSource::KeywordRule,
+            },
+            DeviceEntry {
+                bmk: "=NSV+A01-W1".to_string(),
+                manufacturer: "LAPP".to_string(),
+                article_number: "1119305".to_string(),
+                type_number: "ÖLFLEX".to_string(),
+                description: "Steuerleitung".to_string(),
+                device_group: "Sonstiges".to_string(),
+                label_type: String::new(),
+                include_in_export: false,
+                accessory_count: 0,
+                is_cable: true,
+                source: ClassificationSource::Unknown,
+            },
+        ];
+
+        let tmp = std::env::temp_dir().join(format!(
+            "termigrid_devices_export_test_{}.xlsx",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let (exported, sheets) = export_devices_to_xlsx(&tmp, &devices, true, true).unwrap();
+        assert_eq!(exported, 2);
+        assert_eq!(sheets, 2);
+        assert!(tmp.exists());
+
+        let _ = std::fs::remove_file(&tmp);
     }
 }

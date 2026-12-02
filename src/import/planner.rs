@@ -117,6 +117,8 @@ pub struct PdfBomImportPlan {
     pub strips: Vec<StripImportPlan>,
     pub skipped_foreign: Vec<SkippedForeignItem>,
     pub ignored_non_x_rows: Vec<IgnoredNonTerminalRow>,
+    /// All raw BOM rows belonging to non-terminal devices (for the Geräte-BMK module).
+    pub non_terminal_raw_rows: Vec<RawBomRow>,
     pub total_raw_rows: usize,
 }
 
@@ -480,10 +482,21 @@ pub fn build_import_plan(
         });
     }
 
+    let strip_bmks: HashSet<&str> = strips.iter().map(|s| s.bmk.as_str()).collect();
+    let non_terminal_raw_rows: Vec<RawBomRow> = raw_rows
+        .iter()
+        .filter(|row| {
+            let norm = CompiledImportRules::normalize_bmk(&row.bmk);
+            !norm.is_empty() && !strip_bmks.contains(norm.as_str())
+        })
+        .cloned()
+        .collect();
+
     PdfBomImportPlan {
         strips,
         skipped_foreign,
         ignored_non_x_rows,
+        non_terminal_raw_rows,
         total_raw_rows: raw_rows.len(),
     }
 }

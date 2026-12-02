@@ -75,6 +75,7 @@ pub enum UiIcon {
     PoleBlock1,
     PoleBlock3,
     ImportPdf,
+    Devices,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -666,6 +667,18 @@ pub fn draw_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32) {
             // Table row lines inside document
             painter.line_segment([p(-0.22, 0.24), p(0.36, 0.24)], thin);
             painter.line_segment([p(-0.22, 0.48), p(0.36, 0.48)], thin);
+        }
+        UiIcon::Devices => {
+            // DIN-rail breaker/device module outline with top BMK label plate & toggle switch
+            let body = Rect::from_min_max(p(-0.62, -0.78), p(0.62, 0.78));
+            painter.rect_stroke(body, CornerRadius::same(2), st, StrokeKind::Inside);
+            // Top label tag strip
+            let tag = Rect::from_min_max(p(-0.42, -0.56), p(0.42, -0.22));
+            painter.rect_stroke(tag, CornerRadius::same(1), thin, StrokeKind::Inside);
+            // Center breaker toggle switch
+            let toggle = Rect::from_min_max(p(-0.22, 0.02), p(0.22, 0.44));
+            painter.rect_stroke(toggle, CornerRadius::same(1), st, StrokeKind::Inside);
+            painter.line_segment([p(-0.18, 0.23), p(0.18, 0.23)], thin);
         }
     }
 }

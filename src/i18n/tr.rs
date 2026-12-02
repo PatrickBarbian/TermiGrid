@@ -2890,4 +2890,72 @@ pub fn toast_eplan_cs_exported(l: Language, filename: &str) -> String {
     }
 }
 
+// --- Geräte-BMK (Device Labeling) ---
+
+pub const fn tab_devices(l: Language) -> &'static str {
+    pick(
+        l,
+        [
+            "Geräte-BMK",
+            "Device Tags",
+            "Repères App.",
+            "Sigle App.",
+            "BMK Equipos",
+            "Ozn. aparatów",
+            "Apparaat-BMK",
+        ],
+    )
+}
+
+pub fn toast_devices_extracted(l: Language, count: usize, source: &str) -> String {
+    match l {
+        Language::De => format!("{count} eindeutige Geräte-BMK aus „{source}“ extrahiert."),
+        Language::En => format!("Extracted {count} unique device tags from \"{source}\"."),
+        Language::Fr => format!("{count} repères d'appareils uniques extraits de « {source} »."),
+        Language::It => format!("Estratte {count} sigle apparecchi univoche da «{source}»."),
+        Language::Es => format!("{count} identificadores de equipos únicos extraídos de «{source}»."),
+        Language::Pl => format!("Wyodrębniono {count} unikalnych oznaczeń aparatów z „{source}”."),
+        Language::Nl => format!("{count} unieke apparaat-BMK's uit \"{source}\" geëxtraheerd."),
+    }
+}
+
+pub fn toast_devices_exported_xlsx(l: Language, count: usize, sheets: usize, filename: &str) -> String {
+    match l {
+        Language::De => format!(
+            "Geräte-BMK Excel exportiert: {count} Geräte auf {sheets} Schildtyp-Tabellenblättern ({filename})."
+        ),
+        Language::En => format!(
+            "Device tags Excel exported: {count} devices across {sheets} label-type sheets ({filename})."
+        ),
+        Language::Fr => format!(
+            "Excel repères appareils exporté : {count} appareils sur {sheets} onglets ({filename})."
+        ),
+        Language::It => format!(
+            "Excel sigle apparecchi esportato: {count} apparecchi su {sheets} fogli ({filename})."
+        ),
+        Language::Es => format!(
+            "Excel de equipos exportado: {count} equipos en {sheets} hojas ({filename})."
+        ),
+        Language::Pl => format!(
+            "Wyeksportowano Excel aparatów: {count} aparatów w {sheets} arkuszach ({filename})."
+        ),
+        Language::Nl => format!(
+            "Apparaat-BMK Excel geëxporteerd: {count} apparaten op {sheets} tabbladen ({filename})."
+        ),
+    }
+}
+
+pub fn toast_device_learned(l: Language, key: &str, label_type: &str) -> String {
+    match l {
+        Language::De => format!("Gelernt: „{key}“ → „{label_type}“ in device_label_rules.json gespeichert."),
+        Language::En => format!("Learned: \"{key}\" → \"{label_type}\" saved to device_label_rules.json."),
+        Language::Fr => format!("Mémorisé : « {key} » → « {label_type} » enregistré."),
+        Language::It => format!("Memorizzato: «{key}» → «{label_type}» salvato."),
+        Language::Es => format!("Aprendido: «{key}» → «{label_type}» guardado."),
+        Language::Pl => format!("Zapamiętano: „{key}” → „{label_type}”."),
+        Language::Nl => format!("Opgeslagen: \"{key}\" → \"{label_type}\"."),
+    }
+}
+
+
 
