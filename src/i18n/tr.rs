@@ -2922,10 +2922,10 @@ pub fn toast_devices_extracted(l: Language, count: usize, source: &str) -> Strin
 pub fn toast_devices_exported_xlsx(l: Language, count: usize, sheets: usize, filename: &str) -> String {
     match l {
         Language::De => format!(
-            "Geräte-BMK Excel exportiert: {count} Geräte auf {sheets} Schildtyp-Tabellenblättern ({filename})."
+            "Geräte-BMK Excel exportiert: {count} eindeutige BMK auf {sheets} Tabellenblättern ({filename})."
         ),
         Language::En => format!(
-            "Device tags Excel exported: {count} devices across {sheets} label-type sheets ({filename})."
+            "Device tags Excel exported: {count} unique tags across {sheets} sheets ({filename})."
         ),
         Language::Fr => format!(
             "Excel repères appareils exporté : {count} appareils sur {sheets} onglets ({filename})."

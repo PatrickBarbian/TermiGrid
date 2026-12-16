@@ -15,6 +15,8 @@ pub struct HeaderAliases {
     pub type_number: Vec<String>,
     pub supplier: Vec<String>,
     pub article_number: Vec<String>,
+    #[serde(default)]
+    pub ignore_columns: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -375,8 +377,10 @@ impl CompiledImportRules {
     }
 
     /// Normalizes minor OCR/extraction quirks in IEC 81346 BMKs while preserving full `=Anlage+Ort-BMK`.
+    /// Also strips accidental leading marker/position numbers (e.g. `"11 =A05+S-RACK"` -> `"=A05+S-RACK"`)
+    /// and trailing list commas/semicolons (e.g. `"=F01+R1.A-MA1,,"` -> `"=F01+R1.A-MA1"`).
     pub fn normalize_bmk(raw: &str) -> String {
-        let cleaned: String = raw
+        let mut cleaned: String = raw
             .chars()
             .filter(|&c| c != '$')
             .collect::<String>()
@@ -385,6 +389,23 @@ impl CompiledImportRules {
         if cleaned.is_empty() {
             return String::new();
         }
+
+        // Strip leading marker / position numbers before IEC 81346 markers ('=', '+', '-')
+        let mut cur = cleaned.as_str();
+        loop {
+            let next = strip_leading_marker_number(cur);
+            if next.len() == cur.len() {
+                break;
+            }
+            cur = next;
+        }
+        cleaned = cur
+            .trim_end_matches(|c: char| matches!(c, ',' | ';') || c.is_whitespace())
+            .to_string();
+        if cleaned.is_empty() {
+            return String::new();
+        }
+
         // Collapse accidental whitespace inside wrapped IEC 81346 tags (e.g. "=NSV+A01 -X2L" -> "=NSV+A01-X2L")
         if cleaned.starts_with('=') || cleaned.starts_with('+') || cleaned.starts_with('-') {
             let parts: Vec<&str> = cleaned.split_whitespace().collect();
@@ -709,4 +730,33 @@ pub fn find_matching_end_bracket(
         let en = norm(eb.name);
         (!a.is_empty() && (ea == a || en == a)) || (!t.is_empty() && (ea == t || en == t))
     })
+}
+
+/// Strips a leading marker / position number before an IEC 81346 prefix (`=`, `+`, `-`),
+/// e.g. `"11 =A05+S-RACK"` -> `"=A05+S-RACK"`, `"25. -F1"` -> `"-F1"`.
+fn strip_leading_marker_number(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == 0 || i >= bytes.len() {
+        return s;
+    }
+    if matches!(bytes[i], b'.' | b')' | b':') {
+        i += 1;
+    }
+    let ws_start = i;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i == ws_start || i >= bytes.len() {
+        return s;
+    }
+    let rest = &s[i..];
+    if rest.starts_with('=') || rest.starts_with('+') || rest.starts_with('-') {
+        rest
+    } else {
+        s
+    }
 }

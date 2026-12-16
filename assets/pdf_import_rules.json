@@ -60,6 +60,28 @@
       "part no.",
       "order number",
       "order no."
+    ],
+    "ignore_columns": [
+      "pos",
+      "pos.",
+      "pos.-nr.",
+      "pos.nr.",
+      "pos nr",
+      "position",
+      "positionsnummer",
+      "lfd. nr.",
+      "lfd nr",
+      "lfd-nr",
+      "nr.",
+      "nr",
+      "no.",
+      "item",
+      "markierer",
+      "markierer-nr.",
+      "markierernummer",
+      "markierer nummer",
+      "zeile",
+      "index"
     ]
   },
   "footer_ignore_patterns": [

@@ -51,15 +51,17 @@ fn default_true() -> bool {
 impl DeviceEntry {
     /// Returns the short BMK without `=Anlage` / `+Ort` prefixes (e.g. `=NSV+A01-6S1` -> `-6S1`).
     pub fn short_bmk(&self) -> String {
-        short_bmk(&self.bmk)
+        let norm = CompiledImportRules::normalize_bmk(&self.bmk);
+        short_bmk(&norm)
     }
 
-    /// Returns the display BMK according to `use_short_bmk`.
+    /// Returns the cleaned display BMK according to `use_short_bmk`.
     pub fn export_bmk(&self, use_short_bmk: bool) -> String {
+        let norm = CompiledImportRules::normalize_bmk(&self.bmk);
         if use_short_bmk {
-            short_bmk(&self.bmk)
+            short_bmk(&norm)
         } else {
-            self.bmk.trim().to_string()
+            norm
         }
     }
 

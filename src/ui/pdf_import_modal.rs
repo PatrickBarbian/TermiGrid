@@ -1,13 +1,17 @@
+use std::collections::BTreeSet;
+
 use egui::{Color32, Context, CornerRadius, Frame, Margin, Pos2, Rect, Stroke, Vec2};
 
 use crate::catalog::accessories::find_end_bracket;
 use crate::catalog::TerminalCatalog;
-use crate::i18n::{tr, Strings};
+use crate::i18n::{tr, Language, Strings};
+use crate::import::{parse_page_range_input, LoadedPdfDocument};
 use crate::import::planner::{PdfBomImportPlan, StripImportPlan};
 use crate::ui::icons::{
-    compact_mfg_badge, icon_button, primary_icon_button, show_responsive_modal, UiIcon,
+    compact_mfg_badge, ghost_icon_button, icon_button, primary_icon_button, show_responsive_modal,
+    UiIcon,
 };
-use crate::ui::theme::secondary_text_color;
+use crate::ui::theme::{pill_badge, recessed_card, secondary_text_color, tokens};
 
 /// Per-strip interactive selection inside the PDF BOM import dialog.
 #[derive(Debug, Clone)]
@@ -653,3 +657,508 @@ pub fn show_pdf_import_modal(
     state.open = open;
     confirmed
 }
+
+/// Destination workflow once the user confirms which PDF pages to import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfImportTarget {
+    /// Full PDF BOM import (populates Geräte-BMK + opens terminal strip picker if strips found).
+    #[default]
+    FullBom,
+    /// Geräte-BMK tab PDF import (populates Geräte-BMK list directly).
+    DevicesOnly,
+}
+
+/// Confirmed manual page selection returned by `show_pdf_page_picker_modal`.
+pub struct ConfirmedPdfPageSelection {
+    pub source_label: String,
+    pub target: PdfImportTarget,
+    pub doc: LoadedPdfDocument,
+    pub selected_pages: BTreeSet<u32>,
+}
+
+/// Interactive state for the manual PDF page selection modal (no automatic page detection).
+#[derive(Debug, Default)]
+pub struct PdfPagePickerState {
+    pub open: bool,
+    pub source_label: String,
+    pub target: PdfImportTarget,
+    pub doc: Option<LoadedPdfDocument>,
+    pub selected_pages: BTreeSet<u32>,
+    pub range_input: String,
+    pub range_error: Option<String>,
+    pub last_clicked_page: Option<u32>,
+    pub preview_page: Option<u32>,
+    pub preview_lines: Vec<String>,
+}
+
+impl PdfPagePickerState {
+    pub fn open_with_doc(
+        &mut self,
+        source_label: String,
+        doc: LoadedPdfDocument,
+        target: PdfImportTarget,
+    ) {
+        self.open = true;
+        self.source_label = source_label;
+        self.target = target;
+        self.doc = Some(doc);
+        // Intentionally start empty so the user picks pages manually (no automatic BOM page detection).
+        self.selected_pages.clear();
+        self.range_input.clear();
+        self.range_error = None;
+        self.last_clicked_page = None;
+        self.preview_page = None;
+        self.preview_lines.clear();
+    }
+
+    pub fn close_and_clear(&mut self) {
+        self.open = false;
+        self.doc = None;
+        self.selected_pages.clear();
+        self.range_input.clear();
+        self.range_error = None;
+        self.last_clicked_page = None;
+        self.preview_page = None;
+        self.preview_lines.clear();
+    }
+}
+
+/// Formats a sorted set of 1-based page numbers into a compact human-readable range string
+/// (e.g. `{12, 13, 14, 18, 20, 21}` -> `"12-14, 18, 20-21"`).
+pub fn format_selected_pages_compact(pages: &BTreeSet<u32>) -> String {
+    if pages.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    let mut iter = pages.iter().copied();
+    let mut start = iter.next().unwrap();
+    let mut end = start;
+    for p in iter {
+        if p == end + 1 {
+            end = p;
+        } else {
+            if start == end {
+                parts.push(start.to_string());
+            } else {
+                parts.push(format!("{start}-{end}"));
+            }
+            start = p;
+            end = p;
+        }
+    }
+    if start == end {
+        parts.push(start.to_string());
+    } else {
+        parts.push(format!("{start}-{end}"));
+    }
+    parts.join(", ")
+}
+
+/// Renders the manual PDF page selection modal for complete Plan PDFs or multi-page BOM PDFs.
+/// Strictly manual selection — never auto-detects or auto-selects "Artikelstückliste" pages.
+pub fn show_pdf_page_picker_modal(
+    ctx: &Context,
+    state: &mut PdfPagePickerState,
+    strings: &Strings,
+) -> Option<ConfirmedPdfPageSelection> {
+    if !state.open {
+        return None;
+    }
+
+    let de = matches!(strings.lang, Language::De);
+    let mut confirmed: Option<ConfirmedPdfPageSelection> = None;
+    let mut open = state.open;
+
+    let title = if state.source_label.is_empty() {
+        if de {
+            "PDF-Seiten auswählen".to_string()
+        } else {
+            "Select PDF Pages".to_string()
+        }
+    } else if de {
+        format!("PDF-Seiten auswählen — {}", state.source_label)
+    } else {
+        format!("Select PDF Pages — {}", state.source_label)
+    };
+
+    show_responsive_modal(
+        ctx,
+        "pdf_page_picker_modal",
+        UiIcon::ImportPdf,
+        &title,
+        700.0,
+        &mut open,
+        state,
+        |ui, state| {
+            let t = tokens(ui);
+            let Some(doc) = state.doc.as_ref() else {
+                ui.label(if de {
+                    "Kein PDF-Dokument geladen."
+                } else {
+                    "No PDF document loaded."
+                });
+                return;
+            };
+
+            let total_pages = doc.page_count();
+            let valid_pages: Vec<u32> = doc.page_numbers().to_vec();
+            let selected_count = state.selected_pages.len();
+
+            // Summary badges
+            ui.horizontal_wrapped(|ui| {
+                pill_badge(
+                    ui,
+                    &if de {
+                        format!("{total_pages} Seiten im PDF")
+                    } else {
+                        format!("{total_pages} pages in PDF")
+                    },
+                    t.text_secondary,
+                    t.bg_recessed,
+                );
+                pill_badge(
+                    ui,
+                    &if de {
+                        format!("{selected_count} ausgewählt")
+                    } else {
+                        format!("{selected_count} selected")
+                    },
+                    if selected_count > 0 {
+                        t.accent_text
+                    } else {
+                        t.text_muted
+                    },
+                    if selected_count > 0 {
+                        t.accent_soft
+                    } else {
+                        t.bg_recessed
+                    },
+                );
+                if selected_count > 0 {
+                    let compact = format_selected_pages_compact(&state.selected_pages);
+                    let display_compact = if compact.chars().count() > 42 {
+                        let s: String = compact.chars().take(41).collect();
+                        format!("{s}…")
+                    } else {
+                        compact
+                    };
+                    ui.label(
+                        egui::RichText::new(display_compact)
+                            .monospace()
+                            .size(11.5)
+                            .color(t.text_secondary),
+                    );
+                }
+            });
+
+            ui.add_space(6.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(if de {
+                        "Wähle die relevanten Seiten manuell aus (z. B. Artikelstückliste aus einer kompletten Plan-PDF). Es findet keine automatische Seitenerkennung statt."
+                    } else {
+                        "Manually select the relevant pages (e.g., parts list pages from a complete schematic PDF). No automatic page detection is performed."
+                    })
+                    .size(12.0)
+                    .color(t.text_secondary),
+                )
+                .wrap(),
+            );
+
+            ui.add_space(8.0);
+
+            // Range input & quick selection controls
+            recessed_card(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut state.range_input)
+                            .hint_text(if de {
+                                "Seitenbereich, z. B. 45-52, 58"
+                            } else {
+                                "Page range, e.g. 45-52, 58"
+                            })
+                            .desired_width(220.0),
+                    );
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let apply_clicked = icon_button(
+                        ui,
+                        UiIcon::Check,
+                        if de { "Bereich anwenden" } else { "Apply range" },
+                    )
+                    .clicked();
+
+                    if resp.changed() {
+                        if state.range_input.trim().is_empty() {
+                            state.selected_pages.clear();
+                            state.range_error = None;
+                        } else if let Ok(parsed) =
+                            parse_page_range_input(&state.range_input, &valid_pages)
+                        {
+                            state.selected_pages = parsed;
+                            state.range_error = None;
+                        }
+                    }
+
+                    if enter_pressed || apply_clicked {
+                        match parse_page_range_input(&state.range_input, &valid_pages) {
+                            Ok(parsed) => {
+                                state.selected_pages = parsed;
+                                state.range_error = None;
+                            }
+                            Err(err) => {
+                                state.range_error = Some(err);
+                            }
+                        }
+                    }
+
+                    ui.separator();
+
+                    if icon_button(
+                        ui,
+                        UiIcon::SelectAll,
+                        if de { "Alle Seiten" } else { "All pages" },
+                    )
+                    .clicked()
+                    {
+                        state.selected_pages = valid_pages.iter().copied().collect();
+                        state.range_input = format_selected_pages_compact(&state.selected_pages);
+                        state.range_error = None;
+                    }
+                    if icon_button(
+                        ui,
+                        UiIcon::SelectNone,
+                        if de { "Keine" } else { "None" },
+                    )
+                    .clicked()
+                    {
+                        state.selected_pages.clear();
+                        state.range_input.clear();
+                        state.range_error = None;
+                    }
+                });
+
+                if let Some(err) = &state.range_error {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(err).size(11.5).color(t.warning));
+                }
+            });
+
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(if de {
+                    "Klick = Seite umschalten  ·  Umschalt+Klick = von–bis auswählen  ·  Rechtsklick = Textvorschau der Seite"
+                } else {
+                    "Click = toggle page  ·  Shift+Click = select range  ·  Right-click = page text preview"
+                })
+                .size(11.5)
+                .color(t.text_muted),
+            );
+            ui.add_space(4.0);
+
+            // Scrollable clickable grid of all pages
+            let shift_held = ui.input(|i| i.modifiers.shift);
+            let mut preview_request: Option<u32> = None;
+
+            Frame::NONE
+                .fill(t.bg_panel)
+                .stroke(Stroke::new(1.0, t.border_hairline))
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    egui::ScrollArea::vertical()
+                        .id_salt("pdf_page_picker_grid_scroll")
+                        .max_height(240.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                for &page_num in &valid_pages {
+                                    let is_selected = state.selected_pages.contains(&page_num);
+                                    let fill = if is_selected {
+                                        t.accent_soft
+                                    } else {
+                                        t.bg_surface
+                                    };
+                                    let stroke = if is_selected {
+                                        Stroke::new(1.2, t.accent)
+                                    } else {
+                                        Stroke::new(1.0, t.border_hairline)
+                                    };
+                                    let txt_color = if is_selected {
+                                        t.accent_text
+                                    } else {
+                                        t.text_primary
+                                    };
+                                    let label = egui::RichText::new(page_num.to_string())
+                                        .monospace()
+                                        .size(12.5)
+                                        .color(txt_color);
+                                    let label = if is_selected { label.strong() } else { label };
+
+                                    let btn = egui::Button::new(label)
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(6))
+                                        .min_size(Vec2::new(50.0, 28.0));
+                                    let resp = ui.add(btn);
+
+                                    if resp.clicked() {
+                                        if shift_held
+                                            && let Some(anchor) = state.last_clicked_page
+                                        {
+                                            let (lo, hi) = if anchor <= page_num {
+                                                (anchor, page_num)
+                                            } else {
+                                                (page_num, anchor)
+                                            };
+                                            let select_val = !is_selected;
+                                            for &p in &valid_pages {
+                                                if p >= lo && p <= hi {
+                                                    if select_val {
+                                                        state.selected_pages.insert(p);
+                                                    } else {
+                                                        state.selected_pages.remove(&p);
+                                                    }
+                                                }
+                                            }
+                                        } else if is_selected {
+                                            state.selected_pages.remove(&page_num);
+                                        } else {
+                                            state.selected_pages.insert(page_num);
+                                        }
+                                        state.last_clicked_page = Some(page_num);
+                                        state.range_input =
+                                            format_selected_pages_compact(&state.selected_pages);
+                                        state.range_error = None;
+                                    }
+
+                                    if resp.secondary_clicked() {
+                                        preview_request = Some(page_num);
+                                    }
+                                }
+                            });
+                        });
+                });
+
+            // Optional on-demand single-page preview button for the last clicked page
+            if let Some(last_p) = state.last_clicked_page {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ghost_icon_button(
+                        ui,
+                        UiIcon::Search,
+                        &if de {
+                            format!("Textvorschau für Seite {last_p} anzeigen")
+                        } else {
+                            format!("Preview text of page {last_p}")
+                        },
+                    )
+                    .clicked()
+                    {
+                        preview_request = Some(last_p);
+                    }
+                });
+            }
+
+            if let Some(p) = preview_request {
+                state.preview_page = Some(p);
+                state.preview_lines = doc.extract_page_preview_lines(p, 8);
+            }
+
+            if let Some(p) = state.preview_page {
+                ui.add_space(6.0);
+                recessed_card(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(if de {
+                                format!("Textvorschau — Seite {p}")
+                            } else {
+                                format!("Text Preview — Page {p}")
+                            })
+                            .size(12.0)
+                            .strong()
+                            .color(t.text_primary),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ghost_icon_button(ui, UiIcon::Close, "").clicked() {
+                                state.preview_page = None;
+                                state.preview_lines.clear();
+                            }
+                        });
+                    });
+                    ui.add_space(2.0);
+                    if state.preview_lines.is_empty() {
+                        ui.label(
+                            egui::RichText::new(if de {
+                                "(Kein extrahierbarer Text auf dieser Seite)"
+                            } else {
+                                "(No extractable text on this page)"
+                            })
+                            .size(11.5)
+                            .color(t.text_muted),
+                        );
+                    } else {
+                        for line in &state.preview_lines {
+                            let clipped = if line.chars().count() > 110 {
+                                let s: String = line.chars().take(109).collect();
+                                format!("{s}…")
+                            } else {
+                                line.clone()
+                            };
+                            ui.label(
+                                egui::RichText::new(clipped)
+                                    .monospace()
+                                    .size(11.0)
+                                    .color(t.text_secondary),
+                            );
+                        }
+                    }
+                });
+            }
+        },
+        |ui, state, close_requested| {
+            let selected_count = state.selected_pages.len();
+            let confirm_label = if de {
+                if selected_count > 0 {
+                    format!("Ausgewählte Seiten importieren ({selected_count})")
+                } else {
+                    "Ausgewählte Seiten importieren".to_string()
+                }
+            } else if selected_count > 0 {
+                format!("Import selected pages ({selected_count})")
+            } else {
+                "Import selected pages".to_string()
+            };
+
+            let clicked = ui
+                .add_enabled(selected_count > 0, |ui: &mut egui::Ui| {
+                    primary_icon_button(ui, UiIcon::Check, &confirm_label)
+                })
+                .clicked();
+
+            if clicked && let Some(doc) = state.doc.take() {
+                confirmed = Some(ConfirmedPdfPageSelection {
+                    source_label: state.source_label.clone(),
+                    target: state.target,
+                    doc,
+                    selected_pages: state.selected_pages.clone(),
+                });
+                *close_requested = true;
+            }
+
+            if icon_button(ui, UiIcon::Close, strings.btn_cancel).clicked() {
+                *close_requested = true;
+            }
+        },
+    );
+
+    if !open {
+        state.close_and_clear();
+    }
+    confirmed
+}
+

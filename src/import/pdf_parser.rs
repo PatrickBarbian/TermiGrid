@@ -653,37 +653,60 @@ fn emit_tj_array(
     );
 }
 
-/// Extracts all positioned text spans from an in-memory PDF document.
-pub fn extract_pdf_text_spans(pdf_bytes: &[u8]) -> Result<Vec<PdfTextSpan>, String> {
-    let doc = Document::load_mem(pdf_bytes)
-        .map_err(|e| format!("PDF konnte nicht geladen werden: {e}"))?;
-    let pages = doc.get_pages();
-    if pages.is_empty() {
-        return Err("PDF enthält keine Seiten.".to_string());
+/// Pre-loaded PDF document handle for manual page selection before parsing BOM tables.
+/// Keeps full schematic Plan PDFs fast by only decompressing and extracting selected pages.
+#[derive(Debug)]
+pub struct LoadedPdfDocument {
+    doc: Document,
+    pages: BTreeMap<u32, ObjectId>,
+    page_numbers: Vec<u32>,
+}
+
+impl LoadedPdfDocument {
+    pub fn from_bytes(pdf_bytes: &[u8]) -> Result<Self, String> {
+        let doc = Document::load_mem(pdf_bytes)
+            .map_err(|e| format!("PDF konnte nicht geladen werden: {e}"))?;
+        let pages = doc.get_pages();
+        if pages.is_empty() {
+            return Err("PDF enthält keine Seiten.".to_string());
+        }
+        let page_numbers: Vec<u32> = pages.keys().copied().collect();
+        Ok(Self {
+            doc,
+            pages,
+            page_numbers,
+        })
     }
 
-    let mut spans = Vec::new();
-    for (page_num, page_id) in pages {
-        let page_box = get_page_box_and_rotation(&doc, page_id);
+    pub fn page_count(&self) -> usize {
+        self.page_numbers.len()
+    }
+
+    pub fn page_numbers(&self) -> &[u32] {
+        &self.page_numbers
+    }
+
+    fn extract_single_page_spans(&self, page_num: u32, page_id: ObjectId, out: &mut Vec<PdfTextSpan>) {
+        let page_box = get_page_box_and_rotation(&self.doc, page_id);
         let mut fonts = BTreeMap::new();
         let mut xobjects = HashMap::new();
-        if let Ok((res_opt, res_ids)) = doc.get_page_resources(page_id) {
+        if let Ok((res_opt, res_ids)) = self.doc.get_page_resources(page_id) {
             if let Some(res) = res_opt {
-                collect_fonts_from_resources(&doc, res, &mut fonts);
-                collect_xobjects_from_resources(&doc, res, &mut xobjects);
+                collect_fonts_from_resources(&self.doc, res, &mut fonts);
+                collect_xobjects_from_resources(&self.doc, res, &mut xobjects);
             }
             for id in res_ids {
-                if let Ok(res) = doc.get_dictionary(id) {
-                    collect_fonts_from_resources(&doc, res, &mut fonts);
-                    collect_xobjects_from_resources(&doc, res, &mut xobjects);
+                if let Ok(res) = self.doc.get_dictionary(id) {
+                    collect_fonts_from_resources(&self.doc, res, &mut fonts);
+                    collect_xobjects_from_resources(&self.doc, res, &mut xobjects);
                 }
             }
         }
 
-        let content_bytes = doc.get_page_content(page_id);
+        let content_bytes = self.doc.get_page_content(page_id);
         if !content_bytes.is_empty() {
             extract_stream_spans(
-                &doc,
+                &self.doc,
                 &content_bytes,
                 page_num,
                 page_box,
@@ -691,12 +714,101 @@ pub fn extract_pdf_text_spans(pdf_bytes: &[u8]) -> Result<Vec<PdfTextSpan>, Stri
                 &xobjects,
                 Matrix::identity(),
                 0,
-                &mut spans,
+                out,
             );
         }
     }
 
-    Ok(spans)
+    /// Extracts positioned text spans for only the specified pages (or all pages when `selected_pages` is `None`).
+    pub fn extract_spans_for_pages(
+        &self,
+        selected_pages: Option<&std::collections::BTreeSet<u32>>,
+    ) -> Vec<PdfTextSpan> {
+        let mut spans = Vec::new();
+        for (&page_num, &page_id) in &self.pages {
+            if selected_pages.is_some_and(|set| !set.contains(&page_num)) {
+                continue;
+            }
+            self.extract_single_page_spans(page_num, page_id, &mut spans);
+        }
+        spans
+    }
+
+    /// Extracts up to `max_lines` readable text lines from a single page on demand (no auto-scanning).
+    pub fn extract_page_preview_lines(&self, page_num: u32, max_lines: usize) -> Vec<String> {
+        let Some(&page_id) = self.pages.get(&page_num) else {
+            return Vec::new();
+        };
+        let mut spans = Vec::new();
+        self.extract_single_page_spans(page_num, page_id, &mut spans);
+        let rows = cluster_spans_into_rows(&spans);
+        rows.iter()
+            .map(row_full_line)
+            .filter(|l| !l.trim().is_empty())
+            .take(max_lines)
+            .collect()
+    }
+}
+
+/// Parses a human-entered page range specification like `"12-18, 25, 30-32"` against the
+/// document's available 1-based page numbers.
+pub fn parse_page_range_input(
+    input: &str,
+    valid_pages: &[u32],
+) -> Result<std::collections::BTreeSet<u32>, String> {
+    use std::collections::BTreeSet;
+
+    let valid_set: BTreeSet<u32> = valid_pages.iter().copied().collect();
+    let max_page = valid_pages.last().copied().unwrap_or(0);
+    let mut selected = BTreeSet::new();
+
+    for raw_part in input.split([',', ';']) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let range_split = part
+            .split_once('-')
+            .or_else(|| part.split_once('–'))
+            .or_else(|| part.split_once(".."));
+        if let Some((a_str, b_str)) = range_split {
+            let a = a_str
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Ungültige Seitenangabe: „{part}“"))?;
+            let b = b_str
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("Ungültige Seitenangabe: „{part}“"))?;
+            if a == 0 || b == 0 || a > max_page || b > max_page {
+                return Err(format!(
+                    "Seitenbereich „{part}“ außerhalb von 1–{max_page}."
+                ));
+            }
+            let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+            for p in lo..=hi {
+                if valid_set.contains(&p) {
+                    selected.insert(p);
+                }
+            }
+        } else {
+            let p = part
+                .parse::<u32>()
+                .map_err(|_| format!("Ungültige Seitenangabe: „{part}“"))?;
+            if !valid_set.contains(&p) {
+                return Err(format!("Seite {p} existiert nicht (1–{max_page})."));
+            }
+            selected.insert(p);
+        }
+    }
+
+    Ok(selected)
+}
+
+/// Extracts all positioned text spans from an in-memory PDF document.
+pub fn extract_pdf_text_spans(pdf_bytes: &[u8]) -> Result<Vec<PdfTextSpan>, String> {
+    let loaded = LoadedPdfDocument::from_bytes(pdf_bytes)?;
+    Ok(loaded.extract_spans_for_pages(None))
 }
 
 use std::collections::HashSet;
@@ -709,23 +821,32 @@ struct VisualRow {
     spans: Vec<PdfTextSpan>,
 }
 
+const IGNORED_COL: usize = 6;
+
+fn is_pure_marker_number(text: &str) -> bool {
+    let t = text
+        .trim()
+        .trim_end_matches(['.', ')', ':'])
+        .trim();
+    !t.is_empty() && t.len() <= 6 && t.chars().all(|c| c.is_ascii_digit())
+}
+
 #[derive(Debug, Clone)]
 struct ColumnLayout {
-    /// Sorted left-to-right column descriptors: `(col_index 0..=5, anchor_x, header_width)`.
-    /// Column indices: 0=BMK, 1=Qty, 2=Desc, 3=Type, 4=Supplier, 5=Article.
+    /// Sorted left-to-right column descriptors: `(col_index 0..=6, anchor_x, header_width)`.
+    /// Column indices: 0=BMK, 1=Qty, 2=Desc, 3=Type, 4=Supplier, 5=Article, 6=Ignored (Pos./Markierer).
     columns: Vec<(usize, f32, f32)>,
     /// Right boundary for each entry in `columns` (midpoint to next column; last is +inf).
     right_bounds: Vec<f32>,
 }
 
 impl ColumnLayout {
-    fn from_anchors(anchors: [Option<(f32, f32)>; 6]) -> Option<Self> {
-        let mut cols: Vec<(usize, f32, f32)> = anchors
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, xw)| xw.map(|(x, w)| (idx, x, w)))
-            .collect();
-        if cols.len() < 3 {
+    fn from_anchors(
+        anchors: [Option<(f32, f32)>; 6],
+        ignored_cols: Vec<(f32, f32)>,
+    ) -> Option<Self> {
+        let data_col_count = anchors.iter().filter(|a| a.is_some()).count();
+        if data_col_count < 3 {
             return None;
         }
         // Require at least BMK or Article/Type/Qty alongside other columns to avoid false 3-word matches
@@ -735,6 +856,17 @@ impl ColumnLayout {
             || anchors[1].is_some();
         if !has_key_col {
             return None;
+        }
+        let mut cols: Vec<(usize, f32, f32)> = anchors
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, xw)| xw.map(|(x, w)| (idx, x, w)))
+            .collect();
+        for (ix, iw) in ignored_cols {
+            // Avoid clobbering an identical X coordinate already claimed by a data column
+            if !cols.iter().any(|&(_, ax, _)| (ax - ix).abs() <= 6.0) {
+                cols.push((IGNORED_COL, ix, iw));
+            }
         }
         cols.sort_by(|a, b| a.1.total_cmp(&b.1));
         let mut right_bounds = Vec::with_capacity(cols.len());
@@ -748,7 +880,16 @@ impl ColumnLayout {
         })
     }
 
-    fn assign_column(&self, span_x: f32, span_w: f32) -> usize {
+    fn assign_column(&self, span_x: f32, span_w: f32, span_text: &str) -> Option<usize> {
+        // Drop stray row/marker numbers sitting strictly to the left of an unlabeled margin before BMK
+        if let Some(&(first_col, first_ax, _)) = self.columns.first()
+            && first_col == 0
+            && span_x + span_w <= first_ax - 3.0
+            && is_pure_marker_number(span_text)
+        {
+            return None;
+        }
+
         // First check if the span sits directly inside a header column's horizontal footprint
         // (handles right-aligned Quantity values under a narrow "Menge" header).
         let center_x = span_x + span_w * 0.5;
@@ -760,15 +901,18 @@ impl ColumnLayout {
                 .unwrap_or(f32::INFINITY);
             let col_right = (ax + aw + 6.0).min(next_ax);
             if span_x >= ax - 6.0 && center_x <= col_right && span_x < next_ax {
-                return col_idx;
+                return (col_idx != IGNORED_COL).then_some(col_idx);
             }
         }
         for (i, &bound) in self.right_bounds.iter().enumerate() {
             if span_x < bound {
-                return self.columns[i].0;
+                let col_idx = self.columns[i].0;
+                return (col_idx != IGNORED_COL).then_some(col_idx);
             }
         }
-        self.columns.last().map(|c| c.0).unwrap_or(0)
+        self.columns
+            .last()
+            .and_then(|c| (c.0 != IGNORED_COL).then_some(c.0))
     }
 }
 
@@ -795,6 +939,7 @@ fn match_header_col(text: &str, rules: &CompiledImportRules) -> Option<usize> {
         &rules.raw.header_aliases.type_number,
         &rules.raw.header_aliases.supplier,
         &rules.raw.header_aliases.article_number,
+        &rules.raw.header_aliases.ignore_columns,
     ];
 
     // Pass 1: exact normalized match (ensures "Bezeichnung 1" matches Type No., not Description)
@@ -1097,6 +1242,7 @@ fn match_header_col_exact(text: &str, rules: &CompiledImportRules) -> Option<usi
         &rules.raw.header_aliases.type_number,
         &rules.raw.header_aliases.supplier,
         &rules.raw.header_aliases.article_number,
+        &rules.raw.header_aliases.ignore_columns,
     ];
     for (idx, aliases) in groups.iter().enumerate() {
         if aliases.iter().any(|a| norm_header_token(a) == norm) {
@@ -1125,14 +1271,19 @@ fn detect_page_header(
 
         let mut anchors: [Option<(f32, f32)>; 6] = [None; 6];
         let mut anchor_lens: [usize; 6] = [0; 6];
+        let mut ignored_anchors: Vec<(f32, f32)> = Vec::new();
         let mut consumed_spans: HashSet<(usize, usize)> = HashSet::new();
 
         for (s_idx, sp) in row.spans.iter().enumerate() {
             if let Some(col) = match_header_col(&sp.text, rules) {
-                let len = norm_header_token(&sp.text).len();
-                if anchors[col].is_none() || len > anchor_lens[col] {
-                    anchors[col] = Some((sp.x, sp.width));
-                    anchor_lens[col] = len;
+                if col == IGNORED_COL {
+                    ignored_anchors.push((sp.x, sp.width));
+                } else {
+                    let len = norm_header_token(&sp.text).len();
+                    if anchors[col].is_none() || len > anchor_lens[col] {
+                        anchors[col] = Some((sp.x, sp.width));
+                        anchor_lens[col] = len;
+                    }
                 }
                 consumed_spans.insert((idx, s_idx));
             }
@@ -1163,10 +1314,14 @@ fn detect_page_header(
                         format!("{t1} {t2}")
                     };
                     if let Some(col) = match_header_col_exact(&combined, rules) {
-                        let comb_len = norm_header_token(&combined).len();
-                        if anchors[col].is_none() || comb_len > anchor_lens[col] {
-                            anchors[col] = Some((sp1.x.min(sp2.x), sp1.width.max(sp2.width)));
-                            anchor_lens[col] = comb_len;
+                        if col == IGNORED_COL {
+                            ignored_anchors.push((sp1.x.min(sp2.x), sp1.width.max(sp2.width)));
+                        } else {
+                            let comb_len = norm_header_token(&combined).len();
+                            if anchors[col].is_none() || comb_len > anchor_lens[col] {
+                                anchors[col] = Some((sp1.x.min(sp2.x), sp1.width.max(sp2.width)));
+                                anchor_lens[col] = comb_len;
+                            }
                         }
                         consumed_spans.insert((idx + 1, s2_idx));
                     }
@@ -1180,16 +1335,19 @@ fn detect_page_header(
             for (n_idx, neighbor) in rows.iter().enumerate() {
                 if n_idx != idx && (neighbor.y - row.y).abs() <= 24.0 {
                     for (s_idx, sp) in neighbor.spans.iter().enumerate() {
-                        if let Some(col) = match_header_col(&sp.text, rules)
-                            && anchors[col].is_none()
-                        {
-                            anchors[col] = Some((sp.x, sp.width));
-                            consumed_spans.insert((n_idx, s_idx));
+                        if let Some(col) = match_header_col(&sp.text, rules) {
+                            if col == IGNORED_COL {
+                                ignored_anchors.push((sp.x, sp.width));
+                                consumed_spans.insert((n_idx, s_idx));
+                            } else if anchors[col].is_none() {
+                                anchors[col] = Some((sp.x, sp.width));
+                                consumed_spans.insert((n_idx, s_idx));
+                            }
                         }
                     }
                 }
             }
-            if let Some(layout) = ColumnLayout::from_anchors(anchors) {
+            if let Some(layout) = ColumnLayout::from_anchors(anchors, ignored_anchors) {
                 return Some(DetectedHeader {
                     row_idx: idx,
                     y: row.y,
@@ -1254,7 +1412,9 @@ pub fn parse_eplan_bom_tables(
                 if consumed_header_spans.contains(&(r_idx, s_idx)) {
                     continue;
                 }
-                let col_idx = layout.assign_column(sp.x, sp.width);
+                let Some(col_idx) = layout.assign_column(sp.x, sp.width, &sp.text) else {
+                    continue;
+                };
                 if near_header && match_header_col(&sp.text, rules) == Some(col_idx) {
                     continue;
                 }
@@ -1265,7 +1425,10 @@ pub fn parse_eplan_bom_tables(
             }
 
             let bmk_raw = cols[0].join(" ");
-            let bmk_cell = CompiledImportRules::normalize_bmk(&bmk_raw);
+            let mut bmk_cell = CompiledImportRules::normalize_bmk(&bmk_raw);
+            if is_pure_marker_number(&bmk_cell) {
+                bmk_cell.clear();
+            }
             let qty_cell = cols[1].join(" ").trim().to_string();
             let desc_cell = cols[2].join(" ").trim().to_string();
             let type_cell = cols[3].join(" ").trim().to_string();

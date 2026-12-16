@@ -41,8 +41,8 @@ use crate::export::{
 };
 use crate::i18n::{strings, tr, Language};
 use crate::import::{
-    import_pdf_bytes, import_pdf_path, plan_from_bom_rows,
-    planner::instantiate_imported_strip_with_mappings,
+    import_loaded_pdf_pages, plan_from_bom_rows,
+    planner::instantiate_imported_strip_with_mappings, LoadedPdfDocument,
 };
 use crate::model::bridging::{
     calculate_bridges, CombJumperSegment, WireBridgeReason, POTENTIAL_PALETTE,
@@ -93,7 +93,10 @@ use crate::ui::new_strip_modal::{
     show_spec_picker, InstallPromptDialogState, InstallPromptResolution, InstallSupplyPlacement,
     NewStripDialogState, PendingInstallAction,
 };
-use crate::ui::pdf_import_modal::{show_pdf_import_modal, PdfImportDialogState};
+use crate::ui::pdf_import_modal::{
+    show_pdf_import_modal, show_pdf_page_picker_modal, PdfImportDialogState, PdfImportTarget,
+    PdfPagePickerState,
+};
 use crate::ui::platform_io::{
     pick_eplan_export_dir, pick_export_csv_path, pick_export_dxf_dir, pick_export_dxf_path,
     pick_export_xlsx_path, pick_import_eplan_csv_path, pick_import_pdf_path,
@@ -249,7 +252,8 @@ pub struct TermiGridApp {
     save_strip_library_modal: SaveStripLibraryDialogState,
     strip_library_modal: StripLibraryDialogState,
 
-    // Intelligent PDF BOM Importer & sequential NT configuration queue
+    // Intelligent PDF BOM Importer, manual page picker & sequential NT configuration queue
+    pdf_page_picker_modal: PdfPagePickerState,
     pdf_import_modal: PdfImportDialogState,
     nt_popup_queue: VecDeque<NtQueueEntry>,
 
@@ -363,6 +367,7 @@ impl TermiGridApp {
             global_custom_specs,
             save_strip_library_modal: SaveStripLibraryDialogState::default(),
             strip_library_modal: StripLibraryDialogState::default(),
+            pdf_page_picker_modal: PdfPagePickerState::default(),
             pdf_import_modal: PdfImportDialogState::default(),
             nt_popup_queue: VecDeque::new(),
             toast_queue: ToastQueue::default(),
@@ -687,38 +692,42 @@ impl TermiGridApp {
         count
     }
 
-    fn import_pdf_dialog(&mut self) {
-        if let Some(path) = pick_import_pdf_path() {
-            let label = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("Stückliste.pdf")
-                .to_string();
-            match import_pdf_path(&path, &self.catalog) {
-                Ok(plan) => {
-                    let dev_count = self.populate_devices_from_non_terminal_rows(
-                        &plan.non_terminal_raw_rows,
-                        &label,
-                        plan.strips.is_empty(),
-                    );
-                    if plan.strips.is_empty() && dev_count > 0 {
-                        self.show_welcome = false;
-                        self.active_tab = ActiveTab::Devices;
-                    } else {
-                        self.pdf_import_modal.open_with_plan(label, plan);
-                    }
+    fn open_pdf_bytes_for_import(
+        &mut self,
+        source_label: String,
+        bytes: &[u8],
+        target: PdfImportTarget,
+    ) {
+        match LoadedPdfDocument::from_bytes(bytes) {
+            Ok(doc) => {
+                if doc.page_count() <= 1 {
+                    let pages: BTreeSet<u32> = doc.page_numbers().iter().copied().collect();
+                    self.finish_pdf_page_import(source_label, target, &doc, &pages);
+                } else {
+                    self.pdf_page_picker_modal
+                        .open_with_doc(source_label, doc, target);
                 }
-                Err(err) => {
-                    self.pdf_import_modal.open_with_error(label, err.clone());
-                    self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+            }
+            Err(err) => {
+                if target == PdfImportTarget::FullBom {
+                    self.pdf_import_modal
+                        .open_with_error(source_label, err.clone());
                 }
+                self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
             }
         }
     }
 
-    fn import_pdf_bytes_with_label(&mut self, source_label: String, bytes: &[u8]) {
-        match import_pdf_bytes(bytes, &self.catalog) {
-            Ok(plan) => {
+    fn finish_pdf_page_import(
+        &mut self,
+        source_label: String,
+        target: PdfImportTarget,
+        doc: &LoadedPdfDocument,
+        selected_pages: &BTreeSet<u32>,
+    ) {
+        let plan = import_loaded_pdf_pages(doc, selected_pages, &self.catalog);
+        match target {
+            PdfImportTarget::FullBom => {
                 let dev_count = self.populate_devices_from_non_terminal_rows(
                     &plan.non_terminal_raw_rows,
                     &source_label,
@@ -731,12 +740,51 @@ impl TermiGridApp {
                     self.pdf_import_modal.open_with_plan(source_label, plan);
                 }
             }
-            Err(err) => {
-                self.pdf_import_modal
-                    .open_with_error(source_label, err.clone());
-                self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+            PdfImportTarget::DevicesOnly => {
+                let count = self.populate_devices_from_non_terminal_rows(
+                    &plan.non_terminal_raw_rows,
+                    &source_label,
+                    true,
+                );
+                if count == 0 {
+                    self.notify(
+                        ToastTone::Warning,
+                        format!(
+                            "Keine Nicht-Klemmen-Geräte auf den ausgewählten Seiten von „{source_label}“ gefunden."
+                        ),
+                    );
+                }
             }
         }
+    }
+
+    fn import_pdf_dialog(&mut self) {
+        if let Some(path) = pick_import_pdf_path() {
+            let label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("Stückliste.pdf")
+                .to_string();
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.open_pdf_bytes_for_import(label, &bytes, PdfImportTarget::FullBom);
+                }
+                Err(e) => {
+                    let err = format!("PDF-Datei konnte nicht gelesen werden: {e}");
+                    self.pdf_import_modal.open_with_error(label, err.clone());
+                    self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+                }
+            }
+        }
+    }
+
+    fn import_pdf_bytes_with_label(&mut self, source_label: String, bytes: &[u8]) {
+        let target = if self.active_tab == ActiveTab::Devices && !self.show_welcome {
+            PdfImportTarget::DevicesOnly
+        } else {
+            PdfImportTarget::FullBom
+        };
+        self.open_pdf_bytes_for_import(source_label, bytes, target);
     }
 
     fn import_devices_pdf_dialog(&mut self) {
@@ -746,22 +794,15 @@ impl TermiGridApp {
                 .and_then(|n| n.to_str())
                 .unwrap_or("Stückliste.pdf")
                 .to_string();
-            match import_pdf_path(&path, &self.catalog) {
-                Ok(plan) => {
-                    let count = self.populate_devices_from_non_terminal_rows(
-                        &plan.non_terminal_raw_rows,
-                        &label,
-                        true,
-                    );
-                    if count == 0 {
-                        self.notify(
-                            ToastTone::Warning,
-                            format!("Keine Nicht-Klemmen-Geräte in „{label}“ gefunden."),
-                        );
-                    }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    self.open_pdf_bytes_for_import(label, &bytes, PdfImportTarget::DevicesOnly);
                 }
-                Err(err) => {
-                    self.notify(ToastTone::Error, format!("PDF-Import fehlgeschlagen: {err}"));
+                Err(e) => {
+                    self.notify(
+                        ToastTone::Error,
+                        format!("PDF-Datei konnte nicht gelesen werden: {e}"),
+                    );
                 }
             }
         }
@@ -1288,6 +1329,7 @@ impl eframe::App for TermiGridApp {
         // Global keyboard shortcuts when no modal or onboarding tour is blocking
         let any_modal_open = self.new_strip_modal.open
             || self.install_prompt_modal.open
+            || self.pdf_page_picker_modal.open
             || self.pdf_import_modal.open
             || self.strip_library_modal.open
             || self.save_strip_library_modal.open
@@ -1980,6 +2022,18 @@ impl eframe::App for TermiGridApp {
             self.apply_install_prompt_resolution(res);
         }
 
+        // Manual PDF page selector modal for full Plan PDFs / multi-page BOMs
+        if let Some(sel) =
+            show_pdf_page_picker_modal(ui.ctx(), &mut self.pdf_page_picker_modal, s)
+        {
+            self.finish_pdf_page_import(
+                sel.source_label,
+                sel.target,
+                &sel.doc,
+                &sel.selected_pages,
+            );
+        }
+
         // Intelligent EPLAN PDF BOM import modal
         if let Some(selected_imports) = show_pdf_import_modal(
             ui.ctx(),
@@ -2074,6 +2128,7 @@ impl eframe::App for TermiGridApp {
         // Sequential NT configuration queue (shows one imported NT strip at a time, never overlapping)
         if !self.install_prompt_modal.open
             && self.install_prompt_modal.action.is_none()
+            && !self.pdf_page_picker_modal.open
             && !self.pdf_import_modal.open
             && let Some(next_nt) = self.nt_popup_queue.pop_front()
             && let Some(spec) = self.catalog.find_by_id(&next_nt.base_spec_id)

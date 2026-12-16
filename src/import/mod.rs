@@ -2,9 +2,11 @@ pub mod pdf_parser;
 pub mod planner;
 pub mod rules;
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::catalog::TerminalCatalog;
+pub use crate::import::pdf_parser::{parse_page_range_input, LoadedPdfDocument};
 use crate::import::pdf_parser::{extract_pdf_text_spans, parse_eplan_bom_tables, RawBomRow};
 use crate::import::planner::{build_import_plan, PdfBomImportPlan};
 use crate::import::rules::CompiledImportRules;
@@ -25,6 +27,18 @@ pub fn import_pdf_bytes(
     let spans = extract_pdf_text_spans(pdf_bytes)?;
     let rows = parse_eplan_bom_tables(&spans, &rules);
     Ok(build_import_plan(&rows, &rules, catalog))
+}
+
+/// Imports and plans terminal strips & devices strictly from user-selected pages of an already-loaded PDF.
+pub fn import_loaded_pdf_pages(
+    pdf: &LoadedPdfDocument,
+    selected_pages: &BTreeSet<u32>,
+    catalog: &TerminalCatalog,
+) -> PdfBomImportPlan {
+    let rules = CompiledImportRules::load_default();
+    let spans = pdf.extract_spans_for_pages(Some(selected_pages));
+    let rows = parse_eplan_bom_tables(&spans, &rules);
+    build_import_plan(&rows, &rules, catalog)
 }
 
 /// Plans terminal strips directly from pre-parsed BOM rows (useful for testing and alternate tabular sources).
@@ -785,6 +799,159 @@ mod tests {
             instantiate_imported_strip_with_mappings(strip_plan, 0, false, &[], &catalog)
                 .expect("instantiation should succeed");
         assert_eq!(inst.blocks.len(), 9);
+    }
+
+    #[test]
+    fn strips_leading_marker_numbers_and_ignores_pos_column_in_pdf_bom() {
+        use crate::devices::extract_devices_from_bom_rows;
+        use crate::devices::rules_db::DeviceLabelRulesDb;
+        use lopdf::content::{Content, Operation};
+        use lopdf::{dictionary, Document, Object, Stream};
+
+        // Direct normalize_bmk checks
+        assert_eq!(CompiledImportRules::normalize_bmk("11 =A05+S-RACK"), "=A05+S-RACK");
+        assert_eq!(CompiledImportRules::normalize_bmk("17. =A05+S-RACK"), "=A05+S-RACK");
+        assert_eq!(CompiledImportRules::normalize_bmk("28 =F01+R1.A-BE5,"), "=F01+R1.A-BE5");
+        assert_eq!(CompiledImportRules::normalize_bmk("42 =F01+R1.A-MA1,,"), "=F01+R1.A-MA1");
+        assert_eq!(CompiledImportRules::normalize_bmk("25 -F1"), "-F1");
+        assert_eq!(CompiledImportRules::normalize_bmk("-12T1"), "-12T1");
+
+        fn text_op(x: f32, y: f32, txt: &str) -> Vec<Operation> {
+            vec![
+                Operation::new("BT", vec![]),
+                Operation::new("Tf", vec![Object::Name(b"F1".to_vec()), 9.into()]),
+                Operation::new("Tm", vec![1.into(), 0.into(), 0.into(), 1.into(), x.into(), y.into()]),
+                Operation::new("Tj", vec![Object::string_literal(txt)]),
+                Operation::new("ET", vec![]),
+            ]
+        }
+
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let resources_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+
+        let mut add_page = |ops: Vec<Operation>| {
+            let encoded = Content { operations: ops }.encode().unwrap();
+            let content_id = doc.add_object(Stream::new(dictionary! {}, encoded));
+            doc.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 842.into(), 595.into()],
+                "Resources" => resources_id,
+                "Contents" => content_id,
+            })
+        };
+
+        // Page 1: Cover / schematic page (must be ignored when user selects only page 2)
+        let mut ops1 = Vec::new();
+        ops1.extend(text_op(40.0, 540.0, "Schaltplan Blatt 1 - Einspeisung"));
+        ops1.extend(text_op(40.0, 500.0, "=SCHEMATIC-ONLY-Q99"));
+
+        // Page 2: BOM page with a "Markierer" number column to the left of BMK
+        let mut ops2 = Vec::new();
+        ops2.extend(text_op(20.0, 540.0, "Markierer"));
+        ops2.extend(text_op(75.0, 540.0, "BMK"));
+        ops2.extend(text_op(210.0, 540.0, "Menge"));
+        ops2.extend(text_op(260.0, 540.0, "Bezeichnung"));
+        ops2.extend(text_op(440.0, 540.0, "Typnummer"));
+        ops2.extend(text_op(550.0, 540.0, "Hersteller"));
+        ops2.extend(text_op(650.0, 540.0, "Artikelnummer"));
+
+        ops2.extend(text_op(20.0, 515.0, "11"));
+        ops2.extend(text_op(75.0, 515.0, "=A05+S-RACK"));
+        ops2.extend(text_op(210.0, 515.0, "1"));
+        ops2.extend(text_op(260.0, 515.0, "Schrankteil 1"));
+        ops2.extend(text_op(440.0, 515.0, "DK.7445000"));
+        ops2.extend(text_op(550.0, 515.0, "Rittal"));
+        ops2.extend(text_op(650.0, 515.0, "RIT.7445000"));
+
+        ops2.extend(text_op(20.0, 495.0, "12"));
+        ops2.extend(text_op(75.0, 495.0, "=A05+S-RACK"));
+        ops2.extend(text_op(210.0, 495.0, "1"));
+        ops2.extend(text_op(260.0, 495.0, "Schrankteil 2"));
+        ops2.extend(text_op(440.0, 495.0, "DK.7299000"));
+        ops2.extend(text_op(550.0, 495.0, "Rittal"));
+        ops2.extend(text_op(650.0, 495.0, "RIT.7299000"));
+
+        ops2.extend(text_op(20.0, 475.0, "28"));
+        ops2.extend(text_op(75.0, 475.0, "=F01+R1.A-BE5,"));
+        ops2.extend(text_op(210.0, 475.0, "1"));
+        ops2.extend(text_op(260.0, 475.0, "Melder"));
+        ops2.extend(text_op(440.0, 475.0, "25F2040"));
+        ops2.extend(text_op(550.0, 475.0, "Buerklin"));
+        ops2.extend(text_op(650.0, 475.0, "25F2040"));
+
+        // Page 3: Unselected extra BOM page (must be ignored when only page 2 is picked)
+        let mut ops3 = Vec::new();
+        ops3.extend(text_op(20.0, 540.0, "Markierer"));
+        ops3.extend(text_op(75.0, 540.0, "BMK"));
+        ops3.extend(text_op(210.0, 540.0, "Menge"));
+        ops3.extend(text_op(260.0, 540.0, "Bezeichnung"));
+        ops3.extend(text_op(440.0, 540.0, "Typnummer"));
+        ops3.extend(text_op(550.0, 540.0, "Hersteller"));
+        ops3.extend(text_op(650.0, 540.0, "Artikelnummer"));
+
+        ops3.extend(text_op(20.0, 515.0, "99"));
+        ops3.extend(text_op(75.0, 515.0, "=Z99-IGNORED"));
+        ops3.extend(text_op(210.0, 515.0, "1"));
+        ops3.extend(text_op(260.0, 515.0, "Leitungsschutzschalter B16"));
+        ops3.extend(text_op(440.0, 515.0, "S201-B16"));
+        ops3.extend(text_op(550.0, 515.0, "ABB"));
+        ops3.extend(text_op(650.0, 515.0, "ABB.2CDS251001R0165"));
+
+        let p1 = add_page(ops1);
+        let p2 = add_page(ops2);
+        let p3 = add_page(ops3);
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into(), p3.into()],
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let mut pdf_bytes = Vec::new();
+        doc.save_to(&mut pdf_bytes).unwrap();
+
+        let loaded = LoadedPdfDocument::from_bytes(&pdf_bytes).unwrap();
+        assert_eq!(loaded.page_count(), 3);
+        assert_eq!(loaded.page_numbers(), &[1, 2, 3]);
+
+        // Page range parser checks
+        let parsed = parse_page_range_input("2", loaded.page_numbers()).unwrap();
+        assert_eq!(parsed.into_iter().collect::<Vec<_>>(), vec![2]);
+        let parsed_multi = parse_page_range_input("3-2, 1", loaded.page_numbers()).unwrap();
+        assert_eq!(parsed_multi.into_iter().collect::<Vec<_>>(), vec![1, 2, 3]);
+        assert!(parse_page_range_input("99", loaded.page_numbers()).is_err());
+
+        // On-demand single-page preview check
+        let preview1 = loaded.extract_page_preview_lines(1, 5);
+        assert!(preview1.iter().any(|l| l.contains("Schaltplan Blatt 1")));
+
+        // Import strictly page 2
+        let catalog = TerminalCatalog::load_embedded();
+        let selected = parse_page_range_input("2", loaded.page_numbers()).unwrap();
+        let plan = import_loaded_pdf_pages(&loaded, &selected, &catalog);
+        let db = DeviceLabelRulesDb::with_defaults();
+        let devices = extract_devices_from_bom_rows(&plan.non_terminal_raw_rows, &db);
+
+        let bmks: Vec<&str> = devices.iter().map(|d| d.bmk.as_str()).collect();
+        assert_eq!(bmks, vec!["=A05+S-RACK", "=F01+R1.A-BE5"]);
+        assert_eq!(devices[0].accessory_count, 1);
     }
 }
 

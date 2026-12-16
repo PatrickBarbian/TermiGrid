@@ -792,18 +792,21 @@ pub fn export_to_xlsx(
     Ok(total_labels)
 }
 
-/// Exports selected `Geräte-BMK` device entries to a print-ready Excel workbook,
-/// creating **one dedicated worksheet tab per Label Type (`Schildtyp`)**.
+/// Exports selected `Geräte-BMK` device entries to a print-ready Excel workbook:
+/// - Sheet 1 (`Alle BMK` / `All BMK`): Complete deduplicated list of all exported BMKs.
+/// - Following sheets: One dedicated worksheet tab per Label Type (`Schildtyp`), also deduplicated.
 ///
 /// Every cell is strictly formatted as Excel `Text` (`"@"`) so workshop label printers
 /// import exact designations without Excel auto-formatting dates or numbers.
-/// Returns `(exported_device_count, worksheet_count)`.
+/// Returns `(exported_unique_device_count, worksheet_count)`.
 pub fn export_devices_to_xlsx(
     path: &Path,
     devices: &[crate::devices::DeviceEntry],
     use_short_bmk: bool,
     german_headers: bool,
 ) -> Result<(usize, usize), XlsxError> {
+    use std::collections::HashSet;
+
     let mut workbook = Workbook::new();
 
     // Strict Excel Text format ('@') applied to ALL cells.
@@ -815,70 +818,115 @@ pub fn export_devices_to_xlsx(
     } else {
         "Unmapped"
     };
+    let all_bmk_sheet_title = if german_headers {
+        "Alle BMK"
+    } else {
+        "All BMK"
+    };
 
-    // Group included devices by Schildtyp (BTreeMap ensures deterministic alphabetical tab order)
-    let mut grouped: BTreeMap<String, Vec<&crate::devices::DeviceEntry>> = BTreeMap::new();
+    // Deduplicate all included devices by cleaned BMK (case-insensitive) for both
+    // the complete "Alle BMK" list and the per-label-type tabs.
+    let mut seen_all: HashSet<String> = HashSet::new();
+    let mut all_unique: Vec<(String, &crate::devices::DeviceEntry)> = Vec::new();
+    let mut grouped: BTreeMap<String, Vec<(String, &crate::devices::DeviceEntry)>> = BTreeMap::new();
+
     for dev in devices.iter().filter(|d| d.include_in_export) {
-        let key = if dev.label_type.trim().is_empty() {
+        let bmk_val = dev.export_bmk(use_short_bmk);
+        if bmk_val.is_empty() {
+            continue;
+        }
+        let dedup_key = bmk_val.to_uppercase();
+        if !seen_all.insert(dedup_key) {
+            continue;
+        }
+        let label_key = if dev.label_type.trim().is_empty() {
             unmapped_sheet.to_string()
         } else {
             dev.label_type.trim().to_string()
         };
-        grouped.entry(key).or_default().push(dev);
+        all_unique.push((bmk_val.clone(), dev));
+        grouped.entry(label_key).or_default().push((bmk_val, dev));
     }
 
-    let headers = if german_headers {
+    let all_headers = if german_headers {
+        ["BMK", "Hersteller", "Typnummer", "Gerätegruppe", "Schildtyp"]
+    } else {
+        [
+            "Device Tag",
+            "Manufacturer",
+            "Type Number",
+            "Device Group",
+            "Label Type",
+        ]
+    };
+    let group_headers = if german_headers {
         ["BMK", "Hersteller", "Typnummer", "Gerätegruppe"]
     } else {
         ["Device Tag", "Manufacturer", "Type Number", "Device Group"]
     };
 
     let mut used_names_lower: Vec<String> = Vec::new();
-    let mut total_devices = 0usize;
     let mut sheet_count = 0usize;
 
-    if grouped.is_empty() {
+    // 1. Complete deduplicated BMK overview tab ("Alle BMK")
+    {
+        let tab_name = sanitize_excel_sheet_name(all_bmk_sheet_title, &mut used_names_lower, &[]);
         let ws = workbook.add_worksheet();
-        let tab = sanitize_excel_sheet_name(
-            if german_headers { "Geräte-BMK" } else { "Device-BMK" },
-            &mut used_names_lower,
-            &[],
-        );
-        ws.set_name(&tab)?;
-        for (col, h) in headers.iter().enumerate() {
+        ws.set_name(&tab_name)?;
+        sheet_count += 1;
+
+        for (col, h) in all_headers.iter().enumerate() {
             ws.write_string_with_format(0, col as u16, *h, &header_text_fmt)?;
         }
-        sheet_count = 1;
-    } else {
-        for (label_type, entries) in &grouped {
-            let tab_name = sanitize_excel_sheet_name(label_type, &mut used_names_lower, &[]);
-            let ws = workbook.add_worksheet();
-            ws.set_name(&tab_name)?;
-            sheet_count += 1;
 
-            for (col, h) in headers.iter().enumerate() {
-                ws.write_string_with_format(0, col as u16, *h, &header_text_fmt)?;
-            }
-
-            for (i, dev) in entries.iter().enumerate() {
-                let row_idx = (i + 1) as u32;
-                let bmk_val = dev.export_bmk(use_short_bmk);
-                ws.write_string_with_format(row_idx, 0, &bmk_val, &cell_text_fmt)?;
-                ws.write_string_with_format(row_idx, 1, dev.manufacturer.trim(), &cell_text_fmt)?;
-                ws.write_string_with_format(row_idx, 2, dev.export_type_number(), &cell_text_fmt)?;
-                ws.write_string_with_format(row_idx, 3, dev.device_group.trim(), &cell_text_fmt)?;
-                total_devices += 1;
-            }
-
-            ws.set_column_width(0, 22)?;
-            ws.set_column_width(1, 20)?;
-            ws.set_column_width(2, 26)?;
-            ws.set_column_width(3, 28)?;
+        for (i, (bmk_val, dev)) in all_unique.iter().enumerate() {
+            let row_idx = (i + 1) as u32;
+            let lbl = if dev.label_type.trim().is_empty() {
+                unmapped_sheet
+            } else {
+                dev.label_type.trim()
+            };
+            ws.write_string_with_format(row_idx, 0, bmk_val, &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 1, dev.manufacturer.trim(), &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 2, dev.export_type_number(), &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 3, dev.device_group.trim(), &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 4, lbl, &cell_text_fmt)?;
         }
+
+        ws.set_column_width(0, 24)?;
+        ws.set_column_width(1, 20)?;
+        ws.set_column_width(2, 26)?;
+        ws.set_column_width(3, 28)?;
+        ws.set_column_width(4, 30)?;
+    }
+
+    // 2. Per-label-type tabs (Schildtyp)
+    for (label_type, entries) in &grouped {
+        let tab_name = sanitize_excel_sheet_name(label_type, &mut used_names_lower, &[]);
+        let ws = workbook.add_worksheet();
+        ws.set_name(&tab_name)?;
+        sheet_count += 1;
+
+        for (col, h) in group_headers.iter().enumerate() {
+            ws.write_string_with_format(0, col as u16, *h, &header_text_fmt)?;
+        }
+
+        for (i, (bmk_val, dev)) in entries.iter().enumerate() {
+            let row_idx = (i + 1) as u32;
+            ws.write_string_with_format(row_idx, 0, bmk_val, &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 1, dev.manufacturer.trim(), &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 2, dev.export_type_number(), &cell_text_fmt)?;
+            ws.write_string_with_format(row_idx, 3, dev.device_group.trim(), &cell_text_fmt)?;
+        }
+
+        ws.set_column_width(0, 22)?;
+        ws.set_column_width(1, 20)?;
+        ws.set_column_width(2, 26)?;
+        ws.set_column_width(3, 28)?;
     }
 
     workbook.save(path)?;
-    Ok((total_devices, sheet_count))
+    Ok((all_unique.len(), sheet_count))
 }
 
 #[cfg(test)]
@@ -964,6 +1012,57 @@ mod tests {
 
         let (exported, sheets) = export_devices_to_xlsx(&tmp, &devices, true, true).unwrap();
         assert_eq!(exported, 2);
+        // 1 "Alle BMK" summary tab + 2 per-label-type tabs
+        assert_eq!(sheets, 3);
+        assert!(tmp.exists());
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn devices_xlsx_strips_marker_numbers_and_deduplicates_all_bmk_sheet() {
+        use crate::devices::classifier::ClassificationSource;
+        use crate::devices::DeviceEntry;
+
+        let make_dev = |bmk: &str, typ: &str, lbl: &str| DeviceEntry {
+            bmk: bmk.to_string(),
+            manufacturer: "Rittal".to_string(),
+            article_number: typ.to_string(),
+            type_number: typ.to_string(),
+            description: "Zubehör".to_string(),
+            device_group: "Sonstiges".to_string(),
+            label_type: lbl.to_string(),
+            include_in_export: true,
+            accessory_count: 0,
+            is_cable: false,
+            source: ClassificationSource::Unknown,
+        };
+
+        let devices = vec![
+            make_dev("11 =A05+S-RACK", "DK.7445000", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("12 =A05+S-RACK", "DK.7299000", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("17 =A05+S-RACK", "PAC07", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("27 =F01+R1.A-BE5", "25F2038", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("28 =F01+R1.A-BE5,", "25F2040", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("40 =F01+R1.A-MA1", "25F2038", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("41 =F01+R1.A-MA1,", "25F2040", "Geräteschild 20×8 mm (Standard)"),
+            make_dev("42 =F01+R1.A-MA1,,", "25F2040", "Geräteschild 20×8 mm (Standard)"),
+        ];
+
+        assert_eq!(devices[0].export_bmk(false), "=A05+S-RACK");
+        assert_eq!(devices[4].export_bmk(false), "=F01+R1.A-BE5");
+        assert_eq!(devices[7].export_bmk(false), "=F01+R1.A-MA1");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "termigrid_devices_dedup_test_{}.xlsx",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&tmp);
+
+        let (exported, sheets) = export_devices_to_xlsx(&tmp, &devices, false, true).unwrap();
+        // 8 raw rows with marker numbers / trailing commas deduplicate to 3 unique BMKs
+        assert_eq!(exported, 3);
+        // 1 "Alle BMK" + 1 "Geräteschild 20×8 mm (Standard)"
         assert_eq!(sheets, 2);
         assert!(tmp.exists());
 

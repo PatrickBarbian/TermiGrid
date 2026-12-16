@@ -220,8 +220,13 @@ pub fn show_devices_tab(
             if icon_button(
                 ui,
                 UiIcon::ImportPdf,
-                if de { "PDF-BOM laden" } else { "Import PDF BOM" },
+                if de { "PDF / Plan laden" } else { "Import PDF / Plan" },
             )
+            .on_hover_text(if de {
+                "Artikelstückliste oder komplette Plan-PDF laden und relevante Seiten manuell auswählen."
+            } else {
+                "Load a parts-list PDF or complete schematic PDF and manually pick the relevant pages."
+            })
             .clicked()
             {
                 action = Some(DevicesTabAction::ImportPdfBom);
