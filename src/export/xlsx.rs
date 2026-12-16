@@ -1050,8 +1050,8 @@ mod tests {
         ];
 
         assert_eq!(devices[0].export_bmk(false), "=A05+S-RACK");
-        assert_eq!(devices[4].export_bmk(false), "=F01+R1.A-BE5");
-        assert_eq!(devices[7].export_bmk(false), "=F01+R1.A-MA1");
+        assert_eq!(devices[4].export_bmk(false), "=F01+R1.A-BE5,");
+        assert_eq!(devices[7].export_bmk(false), "=F01+R1.A-MA1,,");
 
         let tmp = std::env::temp_dir().join(format!(
             "termigrid_devices_dedup_test_{}.xlsx",
@@ -1060,8 +1060,10 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
 
         let (exported, sheets) = export_devices_to_xlsx(&tmp, &devices, false, true).unwrap();
-        // 8 raw rows with marker numbers / trailing commas deduplicate to 3 unique BMKs
-        assert_eq!(exported, 3);
+        // 3x "=A05+S-RACK" collapse to 1, while distinct comma-suffixed BMKs
+        // ("=F01+R1.A-BE5", "=F01+R1.A-BE5,", "=F01+R1.A-MA1", "=F01+R1.A-MA1,", "=F01+R1.A-MA1,,")
+        // are all preserved -> 1 + 2 + 3 = 6 unique BMKs.
+        assert_eq!(exported, 6);
         // 1 "Alle BMK" + 1 "Geräteschild 20×8 mm (Standard)"
         assert_eq!(sheets, 2);
         assert!(tmp.exists());

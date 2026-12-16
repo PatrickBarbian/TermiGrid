@@ -808,11 +808,11 @@ mod tests {
         use lopdf::content::{Content, Operation};
         use lopdf::{dictionary, Document, Object, Stream};
 
-        // Direct normalize_bmk checks
+        // Direct normalize_bmk checks (leading marker numbers stripped, trailing commas preserved)
         assert_eq!(CompiledImportRules::normalize_bmk("11 =A05+S-RACK"), "=A05+S-RACK");
         assert_eq!(CompiledImportRules::normalize_bmk("17. =A05+S-RACK"), "=A05+S-RACK");
-        assert_eq!(CompiledImportRules::normalize_bmk("28 =F01+R1.A-BE5,"), "=F01+R1.A-BE5");
-        assert_eq!(CompiledImportRules::normalize_bmk("42 =F01+R1.A-MA1,,"), "=F01+R1.A-MA1");
+        assert_eq!(CompiledImportRules::normalize_bmk("28 =F01+R1.A-BE5,"), "=F01+R1.A-BE5,");
+        assert_eq!(CompiledImportRules::normalize_bmk("42 =F01+R1.A-MA1,,"), "=F01+R1.A-MA1,,");
         assert_eq!(CompiledImportRules::normalize_bmk("25 -F1"), "-F1");
         assert_eq!(CompiledImportRules::normalize_bmk("-12T1"), "-12T1");
 
@@ -950,7 +950,7 @@ mod tests {
         let devices = extract_devices_from_bom_rows(&plan.non_terminal_raw_rows, &db);
 
         let bmks: Vec<&str> = devices.iter().map(|d| d.bmk.as_str()).collect();
-        assert_eq!(bmks, vec!["=A05+S-RACK", "=F01+R1.A-BE5"]);
+        assert_eq!(bmks, vec!["=A05+S-RACK", "=F01+R1.A-BE5,"]);
         assert_eq!(devices[0].accessory_count, 1);
     }
 }

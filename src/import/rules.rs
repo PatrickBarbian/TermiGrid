@@ -377,8 +377,8 @@ impl CompiledImportRules {
     }
 
     /// Normalizes minor OCR/extraction quirks in IEC 81346 BMKs while preserving full `=Anlage+Ort-BMK`.
-    /// Also strips accidental leading marker/position numbers (e.g. `"11 =A05+S-RACK"` -> `"=A05+S-RACK"`)
-    /// and trailing list commas/semicolons (e.g. `"=F01+R1.A-MA1,,"` -> `"=F01+R1.A-MA1"`).
+    /// Also strips accidental leading marker/position numbers (e.g. `"11 =A05+S-RACK"` -> `"=A05+S-RACK"`),
+    /// while preserving intentional BMK suffixes such as trailing commas (`"=F01+R1.A-MA1,"`).
     pub fn normalize_bmk(raw: &str) -> String {
         let mut cleaned: String = raw
             .chars()
@@ -399,9 +399,7 @@ impl CompiledImportRules {
             }
             cur = next;
         }
-        cleaned = cur
-            .trim_end_matches(|c: char| matches!(c, ',' | ';') || c.is_whitespace())
-            .to_string();
+        cleaned = cur.trim().to_string();
         if cleaned.is_empty() {
             return String::new();
         }
